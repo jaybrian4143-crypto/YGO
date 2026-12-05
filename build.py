@@ -46,12 +46,12 @@ def main():
                 raise ValueError(f.filename)
             if "/Players/" in f.filename:
                 raise ValueError("Player data must never be packaged")
-            data = ((overrides / Path(f.filename).name).read_bytes() if f.filename in permitted
+            data = ((overrides / Path(f.filename).name).read_bytes().replace(b"\r\n", b"\n") if f.filename in permitted
                     else source.read(f))
             out.writestr(f.filename, data)
             if f.filename in permitted or f.filename.endswith((".exe", ".dll", "/ShopPackOdds.json", "/ShopPackOddsVisuals.json")):
                 fingerprints[f.filename.removeprefix("YgoMaster/")] = hashlib.sha256(data).hexdigest()
-    catalog_hash = hashlib.sha256((overrides / "Shop.json").read_bytes()).hexdigest()
+    catalog_hash = fingerprints["Data/Shop.json"]
     source = '[assembly:System.Reflection.AssemblyVersion("' + version + '.0")]\n'
     source += 'static class Release { public const string Version="' + version + '";'
     with zipfile.ZipFile(vendor) as archive:

@@ -1,0 +1,112 @@
+--- a/Infos/ShopInfo.cs
++++ b/Infos/ShopInfo.cs
+@@ -146,6 +146,13 @@
+         /// Release date used for IRL sets
+         /// </summary>
+         public DateTime ReleaseDate;
++
++        // Store listing metadata. A global sale deadline is separate from a player's secret-pack timer.
++        public long CatalogUntil;
++        public long CatalogSort;
++        public bool Pickup;
++        public bool Announce;
++        public int ListButtonPriceId;
+ 
+         /// <summary>
+         /// Unlockable shop item which is hidden by default
+--- a/GameServer.State.cs
++++ b/GameServer.State.cs
+@@ -2525,6 +2525,10 @@
+                 {
+                     info.SecretDurationInSeconds = -1;// Temporary, set to 0 in the default/override value checks
+                 }
++                info.CatalogUntil = Utils.GetValue<long>(data, "catalogUntil");
++                info.CatalogSort = Utils.GetValue<long>(data, "sort");
++                info.Pickup = Utils.GetValue<bool>(data, "is_pickup");
++                info.Announce = Utils.GetValue<bool>(data, "sendNew");
+                 info.IconType = (ShopItemIconType)Utils.GetValue<int>(data, "iconType");
+                 info.IconData = Utils.GetValue<string>(data, "iconData");
+                 info.SubCategory = Utils.GetValue<int>(data, "subCategory", 1);
+@@ -2794,6 +2798,10 @@
+                         price = new ShopItemPrice(ItemID.Value.Gem);
+                     }
+                     price.Id = info.Prices.Count + 1;
++                    if (Utils.GetValue<string>(data, "list_button_key") == Utils.GetValue<int>(priceData, "price_id").ToString())
++                    {
++                        info.ListButtonPriceId = price.Id;
++                    }
+                     price.Price = Utils.GetValue<int>(priceData, "use_item_num");
+                     List<object> textArgs;
+                     if (Utils.TryGetValue(priceData, "textArgs", out textArgs) && textArgs.Count > 0)
+--- a/Player.cs
++++ b/Player.cs
+@@ -725,7 +725,7 @@
+             PlayerShopItemState state;
+             if (!ShopItems.TryGetValue(shopItem.ShopId, out state))
+             {
+-                ShopItems[shopItem.ShopId] = state = new PlayerShopItemState();
++                ShopItems[shopItem.ShopId] = state = new PlayerShopItemState { IsNew = shopItem.Announce };
+             }
+             return state;
+         }
+@@ -820,8 +820,12 @@
+         public PlayerShopItemAvailability GetAvailability(ShopInfo shop, ShopItemInfo shopItem, out long buyLimit, out long expireTime, out bool isNew)
+         {
+             buyLimit = 0;
+-            expireTime = 0;
++            expireTime = shopItem.CatalogUntil;
+             isNew = false;
++            if (expireTime > 0 && Utils.GetEpochTime() > expireTime)
++            {
++                return PlayerShopItemAvailability.Hidden;
++            }
+             if (shop.UnlockAllSecrets || shopItem.IsSpecialTime)
+             {
+                 return PlayerShopItemAvailability.Available;
+@@ -836,8 +840,9 @@
+                 }
+                 if (shopItem.SecretDurationInSeconds > 0)
+                 {
+-                    expireTime = state.UnlockedTime + shopItem.SecretDurationInSeconds;
+-                    if (expireTime < Utils.GetEpochTime())
++                    long unlockEnd = state.UnlockedTime + shopItem.SecretDurationInSeconds;
++                    expireTime = expireTime > 0 ? Math.Min(expireTime, unlockEnd) : unlockEnd;
++                    if (unlockEnd < Utils.GetEpochTime())
+                     {
+                         Lock(shopItem);
+                         return PlayerShopItemAvailability.Hidden;
+--- a/Acts/Act_Shop.cs
++++ b/Acts/Act_Shop.cs
+@@ -137,7 +137,7 @@
+             Dictionary<string, object> accessoryShop = new Dictionary<string, object>();
+             Dictionary<string, object> specialShop = new Dictionary<string, object>();
+             ShopItemInfo targetShop = null;
+-            foreach (ShopItemInfo shopItem in Shop.AllShops.Values)
++            foreach (ShopItemInfo shopItem in Shop.AllShops.Values.OrderByDescending(item => item.CatalogSort))
+             {
+                 if (targetShopId != 0)
+                 {
+@@ -355,6 +355,9 @@
+                     data["decoration"] = MiniJSON.Json.Deserialize(shopItem.Decoration);
+                 }
+                 data["searchCategory"] = shopItem.SearchCategory.ToArray();
++                data["sort"] = shopItem.CatalogSort;
++                if (shopItem.Pickup) data["is_pickup"] = true;
++                if (shopItem.Announce) data["sendNew"] = true;
+                 data["limitdate_ts"] = expireTime;
+                 data["limit_buy_count"] = buyLimit;
+                 data["now_buy_count"] = have;
+@@ -476,6 +479,13 @@
+                         }
+                     }
+                     prices[price.Id.ToString()] = priceData;
++                }
++                if (prices.Count > 0)
++                {
++                    string listKey = shopItem.ListButtonPriceId.ToString();
++                    if (!prices.ContainsKey(listKey)) listKey = prices.Keys.First();
++                    data["list_button_key"] = listKey;
++                    data["list_button_price"] = ((Dictionary<string, object>)prices[listKey])["use_item_num"];
+                 }
+                 data["prices"] = prices;
+ 

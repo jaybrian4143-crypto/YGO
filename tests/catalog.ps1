@@ -37,6 +37,45 @@ try {
     }
     $singles = @{31000051=300;31010173=50;31070211=100;31101021=100;31130166=250;31010169=50;31070206=100;31070207=100;31070208=100;31130161=250;31130162=250}
     foreach($id in $singles.Keys){if($shop.AccessoryShop[$id].Prices[0].Price -ne $singles[$id]){throw "Accessory mismatch: $id"}}
+    # Exercise the response used by the native client, including visibility and display price.
+    $requestType=$assembly.GetType('YgoMaster.GameServerWebRequest',$true)
+    $player=[Activator]::CreateInstance($assembly.GetType('YgoMaster.Player',$true),[object[]]@([uint32]17))
+    $request=[Activator]::CreateInstance($requestType,$true)
+    $request.Player=$player
+    $request.Response=[Collections.Generic.Dictionary[string,object]]::new()
+    $request.RemoveList=[Collections.Generic.HashSet[string]]::new()
+    $type.GetMethod('Act_ShopGetList',$flags).Invoke($server,[object[]]@($request,0))
+    $store=$request.Response['Shop']
+    $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    $wave=[ordered]@{'10001089'=1801713599;'10001088'=1799380799;'10001087'=1799380799;'10001902'=1801713599}
+    $expected=@($wave.Keys | Where-Object {$now -le $wave[$_]})
+    $visible=@($store['PackShop'].Values | Where-Object {$_['subCategory'] -eq 1})
+    if (($expected -join ',') -ne (($visible | ForEach-Object {$_['shopId']}) -join ',')){throw 'Unexpected visible selection packs or display order'}
+    foreach($row in $visible){
+        $price=$row['prices'][$row['list_button_key']]
+        if($row['limitdate_ts'] -ne $wave[[string]$row['shopId']] -or !$price -or $price['use_item_num'] -ne 100 -or $row['list_button_price'] -ne 100){
+            throw "Price or deadline mismatch on displayed pack $($row['shopId'])"
+        }
+    }
+    foreach($id in 40021037,40021038){
+        $until=$shop.SpecialShop[$id].CatalogUntil
+        if($until -ne 1801713599){throw "Missing February deadline for $id"}
+        if($now -gt $until){continue}
+        $row=$store['SpecialShop'][[string]$id]
+        if(!$row -or $row['iconType'] -ne 3 -or !$row['iconData'].StartsWith("productthumb_bundleSet_${id}?") -or
+            $row['preview'][0]['path'] -ne $row['iconData'] -or !$row['preview'][0]['isPref'] -or $row['limitdate_ts'] -ne $until){
+            throw "Wrong storefront thumbnail for $id"
+        }
+    }
+    $expired=$shop.PackShop[10001085]
+    $request.ActParams=[Collections.Generic.Dictionary[string,object]]::new()
+    $request.ActParams['shop_id']=$expired.ShopId
+    $request.ActParams['price_id']=$expired.Prices[0].Id
+    $request.ActParams['count']=1
+    $type.GetMethod('Act_ShopPurchase',$flags).Invoke($server,@($request))
+    $outOfTerm=[Enum]::Parse($assembly.GetTypes().Where({$_.Name -eq 'ShopCode'})[0],'OUT_OF_TERM')
+    if($request.ResultCode -ne [int]$outOfTerm){throw 'Expired purchase was not rejected as out of term'}
+    "Shop.get_list selection: $($expected -join ','); both current bundle images checked against storefront metadata; expired purchase rejected."
     "YgoMaster shop load: $($counts|ConvertTo-Json -Compress); validated $($cases.Count) bundles and $($singles.Count) individual offers."
 } finally {
     # Only the unique temporary fixture just created by this test is eligible.

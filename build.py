@@ -7,6 +7,7 @@ import subprocess
 import sys
 import urllib.request
 import zipfile
+from build_server import compile_server
 
 ROOT = Path(__file__).resolve().parent
 BUILD = ROOT / "build"
@@ -37,6 +38,8 @@ def main():
     permitted = {f"YgoMaster/Data/{name}" for name in
                  ("Shop.json", "CardList.json", "Regulation.json", "YdkIds.txt", "ItemID.json")}
     fingerprints = {}
+    csc = Path(__import__("os").environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    server = compile_server(ROOT, BUILD, csc)
     with zipfile.ZipFile(vendor) as source, zipfile.ZipFile(
             BUILD / "game.zip", "w", compression=zipfile.ZIP_DEFLATED) as out:
         for f in source.infolist():
@@ -48,6 +51,8 @@ def main():
                 raise ValueError("Player data must never be packaged")
             data = ((overrides / Path(f.filename).name).read_bytes().replace(b"\r\n", b"\n") if f.filename in permitted
                     else source.read(f))
+            if f.filename == "YgoMaster/YgoMaster.exe":
+                data = server.read_bytes()
             out.writestr(f.filename, data)
             if f.filename in permitted or f.filename.endswith((".exe", ".dll", "/ShopPackOdds.json", "/ShopPackOddsVisuals.json")):
                 fingerprints[f.filename.removeprefix("YgoMaster/")] = hashlib.sha256(data).hexdigest()
@@ -62,7 +67,6 @@ def main():
     source += ' public static readonly string[,] Files = {\n'
     source += ',\n'.join('{"' + name + '","' + value + '"}' for name, value in sorted(fingerprints.items())) + '}; }\n'
     (BUILD / "Release.cs").write_text(source, encoding="utf-8")
-    csc = Path(__import__("os").environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     dest = BUILD / version / "YGO-LAN.exe"
     dest.parent.mkdir(exist_ok=True)
     updater = dest.parent / "YGO-Update.exe"

@@ -23,7 +23,7 @@
 
 ## 發布更新
 
-維護者可修改catalog裡的商品檔和相關卡表，並在VERSION提高三段式版號。Windows需要Python 3.10以上與.NET Framework 4.8。建置流程會從上游下載固定版本、核對SHA-256，並產生一個包含遊戲模組的Windows啟動器。
+維護者可修改catalog裡的商品檔和相關卡表，並在VERSION提高三段式版號。Windows建置環境需要Git、Python 3.10以上與.NET Framework 4.8。建置流程會核對上游發行包與固定版本原始碼的SHA-256，套用商店修正並編譯區網主機。玩家從Release下載Windows啟動器即可。
 
 在倉庫根目錄執行：
 

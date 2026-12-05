@@ -65,7 +65,13 @@ def main():
     csc = Path(__import__("os").environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     dest = BUILD / version / "YGO-LAN.exe"
     dest.parent.mkdir(exist_ok=True)
+    updater = dest.parent / "YGO-Update.exe"
+    updater_sources = sorted((ROOT / "updater").glob("*.cs"))
+    subprocess.run([str(csc), "/nologo", "/target:winexe", "/optimize+", "/codepage:65001",
+                    "/out:" + str(updater), "/reference:System.Windows.Forms.dll,System.Drawing.dll,System.Web.Extensions.dll",
+                    str(BUILD / "Release.cs"), *map(str, updater_sources)], check=True)
     options = [str(csc), "/nologo", "/target:winexe", "/optimize+", "/codepage:65001",
+                    "/resource:" + str(updater) + ",YGO-Update.exe",
                     "/resource:" + str(ROOT / "YgoMaster-LICENSE.txt") + ",YgoMaster-LICENSE.txt",
                     "/resource:" + str(BUILD / "game.zip") + ",game.zip",
                     "/reference:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.Web.Extensions.dll,System.Security.dll",
@@ -73,9 +79,10 @@ def main():
     subprocess.run([options[0], "/out:" + str(dest)] + options[1:], check=True)
     if "--test" in sys.argv:
         tests = BUILD / "Checks.exe"
-        subprocess.run([options[0], "/out:" + str(tests), "/main:Checks"] + options[1:] + [str(ROOT / "tests/Checks.cs")], check=True)
+        subprocess.run([options[0], "/out:" + str(tests), "/main:Checks"] + options[1:] +
+                       [str(ROOT / "tests/Checks.cs"), str(ROOT / "updater/ReleaseFeed.cs"), str(ROOT / "updater/Install.cs")], check=True)
         report = BUILD / "checks.txt"
-        proc = subprocess.run([str(tests), str(report)])
+        proc = subprocess.run([str(tests), str(report), str(dest)])
         print(report.read_text(encoding="utf-8-sig"))
         proc.check_returncode()
         subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "tests/catalog.ps1"),

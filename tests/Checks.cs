@@ -23,8 +23,10 @@ static class Checks {
             var player=Path.Combine(Game.Mod(dir),@"Data\Players\fixture\test.txt");Game.Write(player,new byte[]{9,7,4});
             File.WriteAllText(Path.Combine(Game.Mod(dir),".ygo-lan-version"),"old");Game.Install(dir);
             Expect(first==File.ReadAllText(client) && File.ReadAllBytes(player)[2]==4,"Settings or save overwritten");
-            Expect(Updates.Newer("v1.1.0","1.0.0")!=null && Updates.Newer("v1.0.0","1.0.0")==null &&
-                   Updates.Newer("v0.9.0","1.0.0")==null && Updates.Newer("v1.1.0-beta","1.0.0")==null,"Release comparison");
+            var installed=new Version("1.0.0");
+            Expect(ReleaseFeed.Newer("v1.1.0",installed)!=null && ReleaseFeed.Newer("v1.0.0",installed)==null &&
+                   ReleaseFeed.Newer("v0.9.0",installed)==null && ReleaseFeed.Newer("v1.1.0-beta",installed)==null,"Release comparison");
+            CheckUpdater(dir,args[1]);
             Link.All();
             var target=new Link {IP=IPAddress.Loopback,Index=NetworkInterface.LoopbackInterfaceIndex};
             using(var beacon=new Beacon(target,()=>true,0)){
@@ -33,8 +35,28 @@ static class Checks {
                 peers[0].Catalog="different";Expect(!peers[0].Compatible,"Catalog mismatch accepted");
             }
             var ip=IPAddress.Parse("10.42.0.17");Expect(Beacon.ParseInvite(Beacon.Invite(ip)).Equals(ip),"Invite roundtrip");
-            File.WriteAllText(output,"PASS install, update keeps identity and save, catalog hash, update notification decisions, actual UDP unicast handshake, mismatch rejection, invite roundtrip.");return 0;
+            File.WriteAllText(output,"PASS install, identity and save retention, catalog hash, release decisions, updater integrity rejection, atomic rollback, UDP handshake, mismatch rejection, invite roundtrip.");return 0;
         }catch(Exception ex){File.WriteAllText(output,"FAIL "+ex.ToString());return 1;}
         finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
+    }
+    static void CheckUpdater(string dir,string package){
+        string dest=Path.Combine(dir,"portable.exe"), staged=Path.Combine(dir,"staged.tmp");
+        File.Copy(package,dest);File.Copy(package,staged);
+        var release=new Published{Size=new FileInfo(package).Length,Digest=Game.HashFile(package),Version=ReleaseFeed.LauncherVersion(package)};
+        ReleaseFeed.Verify(release,staged);
+        using(var f=File.OpenWrite(staged)){f.WriteByte(0);}
+        bool rejected=false;try{ReleaseFeed.Verify(release,staged);}catch(InvalidDataException){rejected=true;}
+        Expect(rejected && Game.HashFile(dest)==release.Digest,"Corrupt package accepted");
+        File.Copy(package,staged,true);
+        // An older fixture with the same assembly identity and different bytes exercises rollback on a real replaced file.
+        var helper=new Microsoft.CSharp.CSharpCodeProvider();
+        var compiler=new System.CodeDom.Compiler.CompilerParameters {OutputAssembly=Path.Combine(dir,"YGO-LAN.exe"),GenerateExecutable=true};
+        var result=helper.CompileAssemblyFromSource(compiler,"[assembly:System.Reflection.AssemblyVersion(\"1.0.0.0\")] class Entry {static void Main(){}}");
+        if(result.Errors.HasErrors)throw new Exception("Cannot build rollback fixture");
+        File.Copy(compiler.OutputAssembly,dest,true);string before=Game.HashFile(dest);
+        bool rolledBack=false;
+        try{Install.Replace(dest,new Version("1.0.0"),release,staged,delegate{throw new IOException("fixture apply failure");});}
+        catch(IOException){rolledBack=true;}
+        Expect(rolledBack && Game.HashFile(dest)==before,"Launcher rollback failed");
     }
 }

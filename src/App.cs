@@ -12,11 +12,19 @@ using System.Windows.Forms;
 static class App {
     [STAThread] public static int Main(string[] args) {
         ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
+        if(args.Length==1 && args[0]=="--apply-existing")return Bootstrap.ApplyExisting();
+        bool offline=args.Length==1 && args[0]=="--play-offline";
         bool first;
         using(var owner=new Mutex(true,@"Local\YGO-LAN-Launcher",out first)){
             if(!first){MessageBox.Show("YGO區網版已經開啟。","YGO");return 0;}
             Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new Lobby());
+            if(!offline && !(args.Length==1 && args[0]=="--play")){
+                try{Bootstrap.Check();return 0;}
+                catch(Exception ex){MessageBox.Show("無法啟動更新器。"+Environment.NewLine+ex.Message,"YGO區網版");offline=true;}
+            }
+            var lobby=new Lobby();
+            if(offline)lobby.Text+="（更新檢查暫時無法連線）";
+            Application.Run(lobby);
         }
         return 0;
     }
@@ -49,16 +57,10 @@ sealed class Lobby : Form {
         join.Click+=async (s,e)=>await Work(Join);
         create.Click+=async (s,e)=>await Work(Create);
         copy.Click+=(s,e)=>{try { Clipboard.SetText(Beacon.Invite(((Link)links.SelectedItem).IP));status.Text="邀請碼已複製，可以傳給朋友。"; }catch(Exception ex){status.Text=ex.Message;}};
-        Shown+=async (s,e)=>{dir=Game.Dir();var updates=CheckUpdates();await Work(Scan);await updates;};
+        Shown+=async (s,e)=>{dir=Game.Dir();await Work(Scan);};
         FormClosing+=OnClose;
     }
     void Place(Control c,int x,int y,int w,int h){c.SetBounds(x,y,w,h);Controls.Add(c);}
-    async Task CheckUpdates(){
-        try{var newer=await Task.Run(()=>Updates.Latest());if(newer!=null && !IsDisposed &&
-            MessageBox.Show(this,"已發布v"+newer+"。要前往下載新版整合程式嗎？原有玩家資料會保留。","YGO有新版本",MessageBoxButtons.YesNo)==DialogResult.Yes)Updates.Open(newer);
-        }catch(System.Net.WebException){if(!IsDisposed)Text+="（更新檢查暫時無法連線）";}
-        catch(Exception){if(!IsDisposed)Text+="（無法讀取發行資訊）";}
-    }
     async Task Work(Func<Task> run){
         if(busy)return;busy=true;join.Enabled=create.Enabled=refresh.Enabled=false;
         try{await run();}catch(Exception ex){status.Text=ex.Message;if(!IsDisposed)MessageBox.Show(this,ex.Message,"YGO區網版");}

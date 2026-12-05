@@ -66,7 +66,8 @@ static class Game {
         }
         return true;
     }
-    public static void Install(string dir) {
+    public static void Install(string dir) { Install(dir,Write); }
+    internal static void Install(string dir,Action<string,byte[]> write) {
         if(!Valid(dir)) throw new IOException("請選擇已下載完整遊戲資料的Master Duel資料夾。");
         var engine=new FileInfo(Path.Combine(dir,@"masterduel_Data\Plugins\x86_64\duel.dll"));
         if(!engine.Exists || engine.Length!=Release.EngineSize)throw new IOException("這份遊戲的決鬥元件與整合包不相容。請使用本版支援的Steam遊戲資料。");
@@ -91,11 +92,11 @@ static class Game {
                 byte[] bytes;
                 using(var entry=f.Open()) using(var buffer=new MemoryStream()){entry.CopyTo(buffer);bytes=buffer.ToArray();}
                 if(exists && new FileInfo(dest).Length==bytes.Length && HashFile(dest)==Hash(new MemoryStream(bytes))) continue;
-                Write(dest,bytes);
+                write(dest,bytes);
             }
         }
         if(!MatchesPackage(mod))throw new IOException("區網版程式或遊戲資料核對失敗。");
-        Write(marker,Utf8.GetBytes(Release.Version));
+        write(marker,Utf8.GetBytes(Release.Version));
     }
     static string Field(string source,string name,string value,bool boolean=false,bool onlyEmpty=false) {
         var rx=new Regex(@"(?m)^(\s*"""+name+@"""\s*:\s*)"+(boolean?@"(?:true|false)":@"""(?:\\.|[^""\\])*"""));

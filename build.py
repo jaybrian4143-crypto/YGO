@@ -80,7 +80,8 @@ def main():
     if "--test" in sys.argv:
         tests = BUILD / "Checks.exe"
         subprocess.run([options[0], "/out:" + str(tests), "/main:Checks"] + options[1:] +
-                       [str(ROOT / "tests/Checks.cs"), str(ROOT / "updater/ReleaseFeed.cs"), str(ROOT / "updater/Install.cs")], check=True)
+                       [str(ROOT / "tests/Checks.cs"), str(ROOT / "tests/HostControls.cs"),
+                        str(ROOT / "updater/ReleaseFeed.cs"), str(ROOT / "updater/Install.cs")], check=True)
         report = BUILD / "checks.txt"
         proc = subprocess.run([str(tests), str(report), str(dest)])
         print(report.read_text(encoding="utf-8-sig"))

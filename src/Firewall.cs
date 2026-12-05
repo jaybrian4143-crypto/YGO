@@ -4,9 +4,10 @@ using System.Globalization;
 using System.Net;
 using System.Security.Principal;
 using System.Text;
+using System.Threading;
 
 static class Firewall {
-    public static void Ensure(Link link) {
+    public static void Ensure(Link link,CancellationToken token) {
         var ip=link.IP.ToString();var index=link.Index.ToString(CultureInfo.InvariantCulture);
         var sid=WindowsIdentity.GetCurrent().User.Value;
         var setup=@"$ErrorActionPreference='Stop'
@@ -39,7 +40,9 @@ foreach($proto in 'TCP','UDP') {
   New-NetFirewallRule @argsRule | Out-Null
 }
 exit 0";
+        token.ThrowIfCancellationRequested();
         if(Run(setup,false)==0)return;
+        token.ThrowIfCancellationRequested();
         if(Run(setup,true)!=0)throw new InvalidOperationException("Windows未完成所選網路的防火牆或HTTP設定。");
     }
     static int Run(string script,bool apply) {

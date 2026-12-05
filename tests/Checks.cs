@@ -2,10 +2,17 @@ using System;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Threading;
 
 static class Checks {
     static void Expect(bool ok,string message){if(!ok)throw new InvalidOperationException(message);}
-    public static int Main(string[] args){
+    [STAThread] public static int Main(string[] args){
+        if(args.Length==2 && args[0]=="--host-fixture"){
+            var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
+            File.WriteAllText(args[1],((IPEndPoint)listener.LocalEndpoint).Port.ToString());
+            Thread.Sleep(45000);listener.Stop();return 0;
+        }
         var output=args[0];
         // This diagnostic writes only to its own isolated fixture.
         string dir=Path.Combine(Path.GetTempPath(),"YGO-LAN-test-"+Guid.NewGuid().ToString("N"));
@@ -35,7 +42,8 @@ static class Checks {
                 peers[0].Catalog="different";Expect(!peers[0].Compatible,"Catalog mismatch accepted");
             }
             var ip=IPAddress.Parse("10.42.0.17");Expect(Beacon.ParseInvite(Beacon.Invite(ip)).Equals(ip),"Invite roundtrip");
-            File.WriteAllText(output,"PASS install, identity and save retention, catalog hash, release decisions, updater integrity rejection, atomic rollback, UDP handshake, mismatch rejection, invite roundtrip.");return 0;
+            HostControls.Check(dir,target);
+            File.WriteAllText(output,"PASS install, identity and save retention, catalog hash, release decisions, updater integrity rejection, atomic rollback, UDP handshake, mismatch rejection, invite roundtrip; host button cancels preparation, stops the fixture process, releases TCP/UDP ports and restores lobby actions.");return 0;
         }catch(Exception ex){File.WriteAllText(output,"FAIL "+ex.ToString());return 1;}
         finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
     }

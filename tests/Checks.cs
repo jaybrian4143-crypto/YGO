@@ -1,0 +1,40 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+
+static class Checks {
+    static void Expect(bool ok,string message){if(!ok)throw new InvalidOperationException(message);}
+    public static int Main(string[] args){
+        var output=args[0];
+        // This diagnostic writes only to its own isolated fixture.
+        string dir=Path.Combine(Path.GetTempPath(),"YGO-LAN-test-"+Guid.NewGuid().ToString("N"));
+        try {
+            Directory.CreateDirectory(Path.Combine(dir,"masterduel_Data"));File.WriteAllBytes(Path.Combine(dir,"masterduel.exe"),new byte[0]);
+            var engine=Path.Combine(dir,@"masterduel_Data\Plugins\x86_64\duel.dll");Directory.CreateDirectory(Path.GetDirectoryName(engine));
+            using(var file=File.Create(engine))file.SetLength(Release.EngineSize);
+            Game.Install(dir);
+            var client=Path.Combine(Game.Mod(dir),@"Data\ClientData\ClientSettings.json");
+            Game.Configure(dir,IPAddress.Loopback,true);var first=File.ReadAllText(client);
+            Game.Configure(dir,IPAddress.Loopback,false);
+            var guest=File.ReadAllText(client);Expect(first!=guest,"Hosting identity sent to a peer");
+            Game.Configure(dir,IPAddress.Loopback,false);Expect(guest==File.ReadAllText(client),"Guest identity changed on reconnect");
+            Game.Configure(dir,IPAddress.Loopback,true);Expect(first==File.ReadAllText(client),"Host identity lost");
+            var player=Path.Combine(Game.Mod(dir),@"Data\Players\fixture\test.txt");Game.Write(player,new byte[]{9,7,4});
+            File.WriteAllText(Path.Combine(Game.Mod(dir),".ygo-lan-version"),"old");Game.Install(dir);
+            Expect(first==File.ReadAllText(client) && File.ReadAllBytes(player)[2]==4,"Settings or save overwritten");
+            Expect(Updates.Newer("v1.1.0","1.0.0")!=null && Updates.Newer("v1.0.0","1.0.0")==null &&
+                   Updates.Newer("v0.9.0","1.0.0")==null && Updates.Newer("v1.1.0-beta","1.0.0")==null,"Release comparison");
+            Link.All();
+            var target=new Link {IP=IPAddress.Loopback,Index=NetworkInterface.LoopbackInterfaceIndex};
+            using(var beacon=new Beacon(target,()=>true,0)){
+                var peers=Beacon.Discover(IPAddress.Loopback,beacon.BoundPort);
+                Expect(peers.Count==1 && peers[0].Compatible,"Discovery handshake");
+                peers[0].Catalog="different";Expect(!peers[0].Compatible,"Catalog mismatch accepted");
+            }
+            var ip=IPAddress.Parse("10.42.0.17");Expect(Beacon.ParseInvite(Beacon.Invite(ip)).Equals(ip),"Invite roundtrip");
+            File.WriteAllText(output,"PASS install, update keeps identity and save, catalog hash, update notification decisions, actual UDP unicast handshake, mismatch rejection, invite roundtrip.");return 0;
+        }catch(Exception ex){File.WriteAllText(output,"FAIL "+ex.ToString());return 1;}
+        finally{if(Directory.Exists(dir))Directory.Delete(dir,true);}
+    }
+}

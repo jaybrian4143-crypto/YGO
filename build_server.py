@@ -1,4 +1,4 @@
-"""Build the pinned MIT-licensed YgoMaster server with the storefront patch."""
+"""Build the YgoMaster v1.80 components from their pinned projects."""
 import hashlib
 from pathlib import Path, PurePosixPath
 import subprocess
@@ -11,7 +11,7 @@ COMMIT = "56e94991bbe1d454d054a3f3727bc8c8c286d9cc"
 SOURCE_SHA256 = "c65943feef8b3480a6741d7d3e7188fb321499ab6fe941c23321046175be5867"
 
 
-def compile_server(root, build, csc):
+def compile_components(root, build, csc):
     archive = build / "server-source.zip"
     if not archive.exists():
         url = f"https://codeload.github.com/pixeltris/YgoMaster/zip/{COMMIT}"
@@ -19,10 +19,20 @@ def compile_server(root, build, csc):
             archive.write_bytes(response.read())
     if hashlib.sha256(archive.read_bytes()).hexdigest() != SOURCE_SHA256:
         raise ValueError("Upstream server source digest mismatch")
-    prefix = f"YgoMaster-{COMMIT}/YgoMasterServer/"
-    with tempfile.TemporaryDirectory(prefix="ygo-server-build-") as tmp, zipfile.ZipFile(archive) as source:
+    prefix = f"YgoMaster-{COMMIT}/"
+    with zipfile.ZipFile(archive) as source:
+        server = compile_project(source, prefix + "YgoMasterServer/", "YgoMaster.csproj",
+                                 root / "server/shop.patch", build, csc)
+        client = compile_project(source, prefix, "YgoMasterClient.csproj",
+                                 root / "client/pve-text.patch", build, csc,
+                                 root / "client")
+    return server, client
+
+
+def compile_project(source, prefix, project_file, patch, build, csc, translations=None):
+    with tempfile.TemporaryDirectory(prefix="ygo-build-") as tmp:
         base = Path(tmp)
-        project = ET.fromstring(source.read(prefix + "YgoMaster.csproj"))
+        project = ET.fromstring(source.read(prefix + project_file))
         files = []
         for element in project.findall(".//{*}Compile"):
             name = PurePosixPath(element.attrib["Include"].replace("\\", "/"))
@@ -33,13 +43,20 @@ def compile_server(root, build, csc):
             content = source.read(prefix + str(name)).decode("utf-8-sig")
             dest.write_bytes(content.replace("\r\n", "\n").encode("utf-8"))
             files.append(str(Path(name)))
-        subprocess.run(["git", "apply", "--whitespace=error", str(root / "server/shop.patch")],
+        subprocess.run(["git", "apply", "--whitespace=error", str(patch)],
                        cwd=base, check=True)
-        output = build / "YgoMaster.exe"
+        output = build / (project.findtext(".//{*}AssemblyName") + ".exe")
         references = [el.attrib["Include"] + ".dll" for el in project.findall(".//{*}Reference")]
         response = base / "compile.rsp"
+        options = []
+        defines = "TRACE"
+        if translations is not None:
+            defines += ";YGO_MASTER_CLIENT"
+            files.append(str(translations / "PveText.cs"))
+            options.append("/resource:" + str(translations / "DuelStarter.zh-TW.json") + ",DuelStarter.zh-TW.json")
         response.write_text("\n".join('"' + f + '"' for f in files), encoding="utf-8-sig")
-        subprocess.run([str(csc), "/nologo", "/target:exe", "/platform:x64", "/unsafe+", "/optimize+",
-                        "/define:TRACE", "/codepage:65001", "/out:" + str(output),
-                        "/reference:" + ",".join(references), "@compile.rsp"], cwd=base, check=True)
+        target = project.findtext(".//{*}OutputType").lower()
+        subprocess.run([str(csc), "/nologo", "/target:" + target, "/platform:x64", "/unsafe+", "/optimize+",
+                        "/define:" + defines, "/codepage:65001", "/out:" + str(output),
+                        "/reference:" + ",".join(references), *options, "@compile.rsp"], cwd=base, check=True)
         return output

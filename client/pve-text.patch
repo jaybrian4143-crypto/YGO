@@ -1,0 +1,212 @@
+--- a/YgoMasterClient/ClientSettings.Text.cs
++++ b/YgoMasterClient/ClientSettings.Text.cs
+@@ -567,6 +567,7 @@
+                 return false;
+             }
+ 
++            PveText.Apply(data, ClientSettingsTextFile);
+             CustomTextYgoMaster = Utils.GetValue<string>(data, "CustomTextYgoMaster");
+             CustomTextError = Utils.GetValue<string>(data, "CustomTextError");
+             CustomTextConfirmation = Utils.GetValue<string>(data, "CustomTextConfirmation");
+--- a/YgoMasterClient/DuelStarter.cs
++++ b/YgoMasterClient/DuelStarter.cs
+@@ -1057,7 +1057,7 @@
+                 settings.SetRequiredDefaults();
+                 if (settings.bgms.Count == 1)
+                 {
+-                    string bgm = settings.bgms[0];
++                    string bgm = PveText.MusicLabel(settings.bgms[0]);
+                     int bgmValue;
+                     if (int.TryParse(bgm, out bgmValue))
+                     {
+@@ -1106,7 +1106,7 @@
+                     {
+                         for (int i = 0; i < settings.bgms.Count; i++)
+                         {
+-                            string bgm = settings.bgms[i];
++                            string bgm = PveText.MusicLabel(settings.bgms[i]);
+                             if (bgm == ClientSettings.CustomTextRandom)
+                             {
+                                 settings.bgms[i] = allBgmsRawList[Utils.Rand.Next(allBgmsRawList.Count)];
+@@ -1135,7 +1135,7 @@
+             public void Save()
+             {
+                 SaveFileDialog sfd = new SaveFileDialog();
+-                sfd.Filter = "JSON (*.json)|*.json";
++                sfd.Filter = PveText.Get("Dialog.SettingsFilter", "JSON (*.json)|*.json");
+                 sfd.RestoreDirectory = true;
+                 if (sfd.ShowDialog() == DialogResult.OK)
+                 {
+@@ -1146,7 +1146,7 @@
+                     }
+                     catch (Exception e)
+                     {
+-                        MessageBox.Show("Failed to save '" + sfd.FileName + "'\n\n" + e);
++                        MessageBox.Show(string.Format(PveText.Get("Dialog.SaveError", "Failed to save '{0}'\n\n{1}"), sfd.FileName, e));
+                     }
+                 }
+             }
+@@ -1154,7 +1154,7 @@
+             public void Load(bool includeDecks)
+             {
+                 OpenFileDialog ofd = new OpenFileDialog();
+-                ofd.Filter = "JSON (*.json)|*.json";
++                ofd.Filter = PveText.Get("Dialog.SettingsFilter", "JSON (*.json)|*.json");
+                 ofd.RestoreDirectory = true;
+                 if (ofd.ShowDialog() == DialogResult.OK && File.Exists(ofd.FileName))
+                 {
+@@ -1182,7 +1182,7 @@
+                     }
+                     if (!updatedData)
+                     {
+-                        MessageBox.Show("Failed to load '" + ofd.FileName + "'\n\n" + exception);
++                        MessageBox.Show(string.Format(PveText.Get("Dialog.LoadError", "Failed to load '{0}'\n\n{1}"), ofd.FileName, exception));
+                     }
+                     UpdateData();
+                 }
+@@ -1372,11 +1372,7 @@
+ 
+             public void DuelSettingsFromUI()
+             {
+-                settings.FirstPlayer = GetButtonValueI32(buttons.StartingPlayer);
+-                if (settings.FirstPlayer >= 0)
+-                {
+-                    settings.FirstPlayer--;
+-                }
++                settings.FirstPlayer = Math.Max(-1, GetButtonValueStringIndex(buttons.StartingPlayer) - 1);
+                 int lp = GetButtonValueI32(buttons.LifePoints);
+                 for (int i = 0; i < DuelSettings.MaxPlayers; i++)
+                 {
+@@ -1389,13 +1385,13 @@
+                 }
+                 settings.SharedField = LookupItemName(ItemID.Category.FIELD, GetButtonValueString(buttons.Field));
+                 DuelType duelType;
+-                Enum.TryParse<DuelType>(GetButtonValueString(buttons.DuelType), out duelType);
++                Enum.TryParse<DuelType>(PveText.Value<DuelType>(GetButtonValueString(buttons.DuelType)), out duelType);
+                 settings.Type = (int)duelType;
+                 settings.RandSeed = (uint)GetButtonValueI32(buttons.Seed, 0);
+-                settings.noshuffle = !GetButtonValueBool(buttons.Shuffle);
++                settings.noshuffle = GetButtonValueStringIndex(buttons.Shuffle) == 1;
+                 settings.cpu = GetButtonValueI32(buttons.Cpu, int.MaxValue);
+                 DuelCpuParam cpuParam;
+-                if (Enum.TryParse<DuelCpuParam>(GetButtonValueString(buttons.CpuFlag), out cpuParam) && cpuParam != DuelCpuParam.None)
++                if (Enum.TryParse<DuelCpuParam>(PveText.Value<DuelCpuParam>(GetButtonValueString(buttons.CpuFlag)), out cpuParam) && cpuParam != DuelCpuParam.None)
+                 {
+                     settings.cpuflag = cpuParam.ToString();
+                 }
+@@ -1404,18 +1400,18 @@
+                     settings.cpuflag = null;
+                 }
+                 DuelLimitedType limitedType;
+-                Enum.TryParse<DuelLimitedType>(GetButtonValueString(buttons.Limit), out limitedType);
++                Enum.TryParse<DuelLimitedType>(PveText.Value<DuelLimitedType>(GetButtonValueString(buttons.Limit)), out limitedType);
+                 settings.Limit = (int)limitedType;
+                 settings.bgms.Clear();
+                 if (ClientSettings.DuelStarterShowAllBgms)
+                 {
+-                    settings.bgms.Add(GetButtonValueString(buttons.BGM1));
+-                    settings.bgms.Add(GetButtonValueString(buttons.BGM2));
+-                    settings.bgms.Add(GetButtonValueString(buttons.BGM3));
++                    settings.bgms.Add(PveText.MusicValue(GetButtonValueString(buttons.BGM1)));
++                    settings.bgms.Add(PveText.MusicValue(GetButtonValueString(buttons.BGM2)));
++                    settings.bgms.Add(PveText.MusicValue(GetButtonValueString(buttons.BGM3)));
+                 }
+                 else
+                 {
+-                    settings.bgms.Add(GetButtonValueString(buttons.BGM));
++                    settings.bgms.Add(PveText.MusicValue(GetButtonValueString(buttons.BGM)));
+                 }
+                 settings.MyType = GetButtonValueStringIndex(buttons.Player1) == 0 ? 0 : 1;
+                 //settings.OpponentType = GetButtonValueIndex(buttons.Player2) == 0 ? 1 : 2;
+@@ -1468,21 +1464,21 @@
+                 SetButtonIndexFromI32(buttons.LifePoints, settings.AreAllEqual(settings.life) ? settings.life[0] : -1);
+                 SetButtonIndexFromI32(buttons.Hand, settings.AreAllEqual(settings.hnum) ? settings.hnum[0] : -1);
+                 SetButtonIndexFromItemId(buttons.Field, settings.SharedField);
+-                SetButtonValueString(buttons.DuelType, ((DuelType)settings.Type).ToString());
++                SetButtonValueString(buttons.DuelType, PveText.Label<DuelType>(((DuelType)settings.Type).ToString()));
+                 SetButtonValueString(buttons.Seed, settings.RandSeed == 0 ? null : settings.RandSeed.ToString());
+-                SetButtonValueBool(buttons.Shuffle, !settings.noshuffle);
++                SetButtonIndex(buttons.Shuffle, settings.noshuffle ? 1 : 0);
+                 SetButtonValueString(buttons.Cpu, settings.cpu == int.MaxValue ? null : settings.cpu.ToString());
+-                SetButtonValueString(buttons.CpuFlag, settings.cpuflag);
+-                SetButtonValueString(buttons.Limit, ((DuelLimitedType)settings.Limit).ToString());
++                SetButtonValueString(buttons.CpuFlag, PveText.Label<DuelCpuParam>(settings.cpuflag));
++                SetButtonValueString(buttons.Limit, PveText.Label<DuelLimitedType>(((DuelLimitedType)settings.Limit).ToString()));
+                 if (ClientSettings.DuelStarterShowAllBgms)
+                 {
+-                    SetButtonValueString(buttons.BGM1, settings.bgms.Count < 3 ? null : settings.bgms[0]);
+-                    SetButtonValueString(buttons.BGM2, settings.bgms.Count < 3 ? null : settings.bgms[1]);
+-                    SetButtonValueString(buttons.BGM3, settings.bgms.Count < 3 ? null : settings.bgms[2]);
++                    SetButtonValueString(buttons.BGM1, settings.bgms.Count < 3 ? null : PveText.MusicLabel(settings.bgms[0]));
++                    SetButtonValueString(buttons.BGM2, settings.bgms.Count < 3 ? null : PveText.MusicLabel(settings.bgms[1]));
++                    SetButtonValueString(buttons.BGM3, settings.bgms.Count < 3 ? null : PveText.MusicLabel(settings.bgms[2]));
+                 }
+                 else
+                 {
+-                    SetButtonValueString(buttons.BGM, settings.bgms.Count == 0 ? null : settings.bgms[0]);
++                    SetButtonValueString(buttons.BGM, settings.bgms.Count == 0 ? null : PveText.MusicLabel(settings.bgms[0]));
+                 }
+                 SetButtonIndex(buttons.Player1, settings.MyType == 0 ? 0 : 1);
+                 //SetButtonIndex(buttons.Player2, settings.OpponentType == 1 ? 0 : 1);
+@@ -1554,17 +1550,17 @@
+                 List<string> cpuFlagStrings = new List<string>();
+                 foreach (string name in Enum.GetNames(typeof(DuelCpuParam)))
+                 {
+-                    cpuFlagStrings.Add(name);
++                    cpuFlagStrings.Add(PveText.Label<DuelCpuParam>(name));
+                 }
+                 List<string> limitedTypeStrings = new List<string>();
+                 foreach (string name in Enum.GetNames(typeof(DuelLimitedType)))
+                 {
+-                    limitedTypeStrings.Add(name);
++                    limitedTypeStrings.Add(PveText.Label<DuelLimitedType>(name));
+                 }
+                 List<string> duelType = new List<string>();
+-                duelType.Add(DuelType.Normal.ToString());
+-                duelType.Add(DuelType.Speed.ToString());
+-                duelType.Add(DuelType.Rush.ToString());
++                duelType.Add(PveText.Label<DuelType>(DuelType.Normal.ToString()));
++                duelType.Add(PveText.Label<DuelType>(DuelType.Speed.ToString()));
++                duelType.Add(PveText.Label<DuelType>(DuelType.Rush.ToString()));
+                 //duelType.Add(DuelType.Tag.ToString());
+ 
+                 if (bgmStrings.Count == 0)
+@@ -1595,14 +1591,14 @@
+                 });
+                 buttons.OpenDeckEditor = AddButtonString(infosList, "OpenDeckEditor", ClientSettings.CustomTextDuelStarterOpenDeckEditor, null);
+                 AddLabel(infosList, ClientSettings.CustomTextDuelStarterSettings);
+-                buttons.StartingPlayer = AddButtonString(infosList, "StartingPlayer", ClientSettings.CustomTextDuelStarterStartingPlayer, new string[] { ClientSettings.CustomTextRandom, "1", "2"/*, "3", "4"*/ });
++                buttons.StartingPlayer = AddButtonString(infosList, "StartingPlayer", ClientSettings.CustomTextDuelStarterStartingPlayer, new string[] { ClientSettings.CustomTextRandom, PveText.Get("Starter.1", "1"), PveText.Get("Starter.2", "2")/*, "3", "4"*/ });
+                 buttons.LifePoints = AddButtonString(infosList, "LifePoints", ClientSettings.CustomTextDuelStarterLifePoints, lpStrings);
+                 buttons.Hand = AddButtonString(infosList, "Hand", ClientSettings.CustomTextDuelStarterHand, handStrings);
+                 buttons.Field = AddButtonString(infosList, "Field", ClientSettings.CustomTextDuelStarterField, GetItemNames(ItemID.Category.FIELD).Values.ToArray());
+                 buttons.DuelType = AddButtonString(infosList, "DuelType", ClientSettings.CustomTextDuelStarterDuelType, duelType.ToArray());
+                 AddLabel(infosList, ClientSettings.CustomTextDuelStarterAdvancedSettings);
+                 buttons.Seed = AddButtonString(infosList, "Seed", ClientSettings.CustomTextDuelStarterSeed, seedStrings.ToArray());
+-                buttons.Shuffle = AddButtonBool(infosList, "Shuffle", ClientSettings.CustomTextDuelStarterShuffle, true);
++                buttons.Shuffle = AddButtonString(infosList, "Shuffle", ClientSettings.CustomTextDuelStarterShuffle, new string[] { ClientSettings.CustomTextOn, ClientSettings.CustomTextOff });
+                 buttons.Cpu = AddButtonString(infosList, "Cpu", ClientSettings.CustomTextDuelStarterCpu, cpuParamStrings.ToArray());
+                 buttons.CpuFlag = AddButtonString(infosList, "CpuFlag", ClientSettings.CustomTextDuelStarterCpuFlag, cpuFlagStrings.ToArray());
+                 buttons.Limit = AddButtonString(infosList, "Limit", ClientSettings.CustomTextDuelStarterLimit, limitedTypeStrings.ToArray());
+@@ -1739,7 +1735,7 @@
+                 }
+                 else if (buttonPtr == buttons.Shuffle)
+                 {
+-                    buttonBoolValueInfoSwitchValue.Invoke(buttonPtr);
++                    SetButtonIndex(buttons.Shuffle, GetButtonValueStringIndex(buttons.Shuffle) == 0 ? 1 : 0);
+                     UpdateData();
+                 }
+                 else
+@@ -1764,10 +1760,10 @@
+                                 {
+                                     OpenFileDialog ofd = new OpenFileDialog();
+                                     ofd.Filter =
+-                                        "JSON (*.json)|*.json" +
++                                        PveText.Get("Dialog.DeckFilter", "JSON (*.json)|*.json" +
+                                         "|YDK (*.ydk)|*.ydk" +
+                                         "|JSON / YDK (*.json;*.ydk)|*.json;*.ydk" +
+-                                        "|All Files (*.*)|*.*";
++                                        "|All Files (*.*)|*.*");
+                                     ofd.FilterIndex = 3;
+                                     ofd.RestoreDirectory = true;
+                                     if (ofd.ShowDialog() == DialogResult.OK && File.Exists(ofd.FileName))

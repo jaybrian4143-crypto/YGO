@@ -35,6 +35,7 @@ sealed class Lobby : Form {
     readonly ListBox hosts=new ListBox();
     readonly TextBox code=new TextBox();
     readonly Label status=new Label{AutoSize=false};
+    readonly Button reload=new Button{Text="重新整理主機",Enabled=false};
     readonly Button refresh=new Button{Text="尋找主機"}, join=new Button{Text="加入主機"}, create=new Button{Text="開設主機"}, copy=new Button{Text="複製邀請碼",Enabled=false};
     string dir;
     Beacon beacon;
@@ -43,7 +44,7 @@ sealed class Lobby : Form {
     bool busy,ownServer,closing;
     public Lobby(){
         Text="YGO 區網版  v"+Release.Version;AutoScaleMode=AutoScaleMode.Dpi;
-        ClientSize=new Size(510,395); FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
+        ClientSize=new Size(510,424); FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
         Font=new Font("Microsoft JhengHei UI",10);
         var l1=new Label{Text="同一個區網或VPN上的主機"};Place(l1,18,14,323,24);Place(refresh,362,10,130,32);
         Place(hosts,18,50,474,94);
@@ -51,11 +52,12 @@ sealed class Lobby : Form {
         Place(code,18,185,322,28);Place(join,351,181,141,34);
         var l3=new Label{Text="在這個網路開設主機"};Place(l3,18,234,300,24);
         Place(links,18,262,322,29);Place(create,351,257,141,34);
-        Place(copy,351,304,141,34);Place(status,18,304,315,82);
+        Place(reload,18,304,150,34);Place(copy,351,304,141,34);Place(status,18,350,474,65);
         links.Items.AddRange(Link.All());if(links.Items.Count>0)links.SelectedIndex=0;
         hosts.DoubleClick+=async (s,e)=>{if(join.Enabled)await Work(Join);};
         refresh.Click+=async (s,e)=>await Work(Scan);
         join.Click+=async (s,e)=>await Work(Join);
+        reload.Click+=async (s,e)=>await Work(Reload);
         create.Click+=async (s,e)=>{
             if(starting!=null){
                 starting.Cancel();
@@ -75,6 +77,12 @@ sealed class Lobby : Form {
         create.Enabled=starting!=null?!starting.IsCancellationRequested:!busy;
         refresh.Enabled=join.Enabled=links.Enabled=idle && !busy;
         copy.Enabled=beacon!=null && !busy;
+        reload.Enabled=beacon!=null && server!=null && !server.HasExited && !busy;
+    }
+    async Task Reload(){
+        var host=server;
+        status.Text="正在重讀玩家存檔與牌組…";
+        status.Text=await Task.Run(()=>HostRefreshChannel.Request(host));
     }
     async Task Work(Func<Task> run){
         if(busy)return;busy=true;UpdateControls();

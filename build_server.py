@@ -54,6 +54,12 @@ def compile_project(source, prefix, project_file, patch, build, csc, translation
             defines += ";YGO_MASTER_CLIENT"
             files.append(str(translations / "PveText.cs"))
             options.append("/resource:" + str(translations / "DuelStarter.zh-TW.json") + ",DuelStarter.zh-TW.json")
+        else:
+            server_dir = patch.parent
+            subprocess.run(["git", "apply", "--whitespace=error", str(server_dir / "live-refresh.patch")], cwd=base, check=True)
+            files.extend(str(path) for path in (server_dir / "LiveRefresh.cs", server_dir / "SaveMerge.cs",
+                                                server_dir.parent / "src/HostRefreshChannel.cs"))
+            references.append("System.Web.Extensions.dll")
         response.write_text("\n".join('"' + f + '"' for f in files), encoding="utf-8-sig")
         target = project.findtext(".//{*}OutputType").lower()
         subprocess.run([str(csc), "/nologo", "/target:" + target, "/platform:x64", "/unsafe+", "/optimize+",

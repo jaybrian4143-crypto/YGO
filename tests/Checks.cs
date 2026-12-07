@@ -12,6 +12,7 @@ static class Checks {
     static void Expect(bool ok,string message){if(!ok)throw new InvalidOperationException(message);}
     [STAThread] public static int Main(string[] args){
         if(args.Length==2 && args[0]=="--host-fixture"){
+            HostRefreshChannel.Listen(()=>"OK fixture refreshed");
             var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
             File.WriteAllText(args[1],((IPEndPoint)listener.LocalEndpoint).Port.ToString());
             Thread.Sleep(45000);listener.Stop();return 0;

@@ -1,0 +1,338 @@
+--- a/Acts/Act_Deck.cs
++++ b/Acts/Act_Deck.cs
+@@ -26,7 +26,7 @@
+             DeckInfo deck;
+             if (request.Player.Decks.TryGetValue(deckId, out deck))
+             {
+-                DeleteDeck(deck);
++                DeleteDeck(request.Player, deck);
+                 request.Player.Decks.Remove(deckId);
+                 WriteDeckRemoval(request, deckId);
+                 SavePlayer(request.Player);
+@@ -45,7 +45,7 @@
+                 DeckInfo deck;
+                 if (request.Player.Decks.TryGetValue(deckId, out deck))
+                 {
+-                    DeleteDeck(deck);
++                    DeleteDeck(request.Player, deck);
+                     request.Player.Decks.Remove(deckId);
+                     WriteDeckRemoval(request, deckId);
+                 }
+@@ -100,7 +100,7 @@
+                 request.Player.Decks[deck.Id] = deck;
+                 if (deck.Name != existingDeck.Name)
+                 {
+-                    DeleteDeck(deck);
++                    DeleteDeck(request.Player, deck);
+                     deck.GetNewFilePath(GetDecksDirectory(request.Player));
+                 }
+                 if (accessory == null)
+@@ -118,7 +118,7 @@
+                 deck.TimeEdited = Utils.GetEpochTime();
+             }
+             SortDecks(request.Player, request);
+-            SaveDeck(deck);
++            SaveDeck(request.Player, deck);
+             WriteDeck(request, deck.Id);
+             WriteDeckList(request, deck.Id);
+             SavePlayer(request.Player);
+@@ -189,7 +189,7 @@
+                 {
+                     deck.DisplayCards.FromIndexedDictionary(pickCards);
+                 }
+-                SaveDeck(deck);
++                SaveDeck(request.Player, deck);
+             }
+             WriteDeck(request, deckId);
+         }
+@@ -347,7 +347,7 @@
+                 if (deckModified)
+                 {
+                     deck.Accessory.Sanitize(request.Player);
+-                    SaveDeck(deck);
++                    SaveDeck(request.Player, deck);
+                 }
+                 SavePlayer(request.Player);
+                 WriteUser(request);
+--- a/GameServer.State.cs
++++ b/GameServer.State.cs
+@@ -1769,53 +1769,52 @@
+         {
+             lock (player)
+             {
+-                //LogInfo("Save (player)");
+-                Dictionary<string, object> data = new Dictionary<string, object>();
+-                if (MultiplayerEnabled)
+-                {
+-                    data["Token"] = player.Token;
+-                }
+-                data["Code"] = player.Code;
+-                data["Name"] = player.Name;
+-                data["Rank"] = player.Rank;
+-                data["Rate"] = player.Rate;
+-                data["Level"] = player.Level;
+-                data["Exp"] = player.Exp;
+-                data["Gems"] = player.Gems;
+-                data["IconId"] = player.IconId;
+-                data["IconFrameId"] = player.IconFrameId;
+-                data["AvatarId"] = player.AvatarId;
+-                data["Wallpaper"] = player.Wallpaper;
+-                data["WallpaperHome"] = player.WallpaperHome.ToArray();
+-                data["DuelBgmMode"] = (int)player.DuelBgmMode;
+-                data["CraftPoints"] = player.CraftPoints.ToDictionary();
+-                data["OrbPoints"] = player.OrbPoints.ToDictionary();
+-                data["SelectedDeck"] = player.Duel.SelectedDeckToDictionary();
+-                data["TitleTags"] = player.TitleTags.ToArray();
+-                data["CardFavorites"] = player.CardFavorites.ToDictionary();
+-                data["CardLock"] = player.CardLock.ToDictionary();
+-                data["Items"] = player.Items.ToArray();
+-                data["SoloLastPlayedChaterId"] = player.SoloLastPlayedChaterId;
+-                data["SoloChapters"] = player.SoloChaptersToDictionary();
+-                data["ShopState"] = player.ShopState.ToDictionary();
+-                data["CardFiles"] = player.CardFiles.ToDictionary();
+-                data["Cards"] = player.Cards.ToDictionary();
+-                if (MultiplayerEnabled)
+-                {
+-                    data["Friends"] = GetFriends(player);
+-                }
+-                string jsonFormatted = MiniJSON.Json.Format(MiniJSON.Json.Serialize(data));
+-                string dir = GetPlayerDirectory(player);
+-                Utils.TryCreateDirectory(dir);
+-                try
+-                {
+-                    File.WriteAllText(Path.Combine(dir, "Player.json"), jsonFormatted);
+-                }
+-                catch
+-                {
+-                }
+-                player.RequiresSaving = false;
+-            }
++                try { PersistPlayer(player, CapturePlayer(player)); }
++                catch (Exception)
++                {
++                    player.RequiresSaving = true;
++                    Utils.LogWarning("Player save deferred; verify player file " + player.Code);
++                }
++            }
++        }
++
++        Dictionary<string, object> CapturePlayer(Player player)
++        {
++            Dictionary<string, object> data = new Dictionary<string, object>();
++            if (MultiplayerEnabled)
++            {
++                data["Token"] = player.Token;
++            }
++            data["Code"] = player.Code;
++            data["Name"] = player.Name;
++            data["Rank"] = player.Rank;
++            data["Rate"] = player.Rate;
++            data["Level"] = player.Level;
++            data["Exp"] = player.Exp;
++            data["Gems"] = player.Gems;
++            data["IconId"] = player.IconId;
++            data["IconFrameId"] = player.IconFrameId;
++            data["AvatarId"] = player.AvatarId;
++            data["Wallpaper"] = player.Wallpaper;
++            data["WallpaperHome"] = player.WallpaperHome.ToArray();
++            data["DuelBgmMode"] = (int)player.DuelBgmMode;
++            data["CraftPoints"] = player.CraftPoints.ToDictionary();
++            data["OrbPoints"] = player.OrbPoints.ToDictionary();
++            data["SelectedDeck"] = player.Duel.SelectedDeckToDictionary();
++            data["TitleTags"] = player.TitleTags.ToArray();
++            data["CardFavorites"] = player.CardFavorites.ToDictionary();
++            data["CardLock"] = player.CardLock.ToDictionary();
++            data["Items"] = player.Items.ToArray();
++            data["SoloLastPlayedChaterId"] = player.SoloLastPlayedChaterId;
++            data["SoloChapters"] = player.SoloChaptersToDictionary();
++            data["ShopState"] = player.ShopState.ToDictionary();
++            data["CardFiles"] = player.CardFiles.ToDictionary();
++            data["Cards"] = player.Cards.ToDictionary();
++            if (MultiplayerEnabled)
++            {
++                data["Friends"] = GetFriends(player);
++            }
++            return data;
+         }
+ 
+         string GetLocalPlayerSaveDataDir()
+@@ -1849,10 +1848,18 @@
+         {
+             Dictionary<string, object> data = null;
+             string path = Path.Combine(GetPlayerDirectory(player), "Player.json");
++            byte[] raw = null;
+             if (!string.IsNullOrEmpty(path) && File.Exists(path))
+             {
+-                data = MiniJSON.Json.DeserializeStripped(File.ReadAllText(path)) as Dictionary<string, object>;
+-            }
++                raw = File.ReadAllBytes(path);
++                data = MiniJSON.Json.DeserializeStripped(Decode(raw)) as Dictionary<string, object>;
++            }
++            LoadPlayerData(player, data, true);
++            RememberLoaded(player, raw, data);
++        }
++
++        void LoadPlayerData(Player player, Dictionary<string, object> data, bool loadDeckFiles)
++        {
+             bool isNewPlayer = data == null;
+             if (data == null)
+             {
+@@ -2036,7 +2043,7 @@
+                 }
+             }
+             string decksDir = GetDecksDirectory(player);
+-            if (Directory.Exists(decksDir))
++            if (loadDeckFiles && Directory.Exists(decksDir))
+             {
+                 foreach (string file in Directory.GetFiles(decksDir))
+                 {
+@@ -2079,9 +2086,9 @@
+             UpdateCardFilesStatus(player);
+         }
+ 
+-        void SaveDeck(DeckInfo deck)
++        void SaveDeck(Player player, DeckInfo deck)
+         {
+-            deck.Save();
++            SaveDeckFile(player, deck);
+         }
+ 
+         void LoadDeck(Player player, string file)
+@@ -2097,6 +2104,7 @@
+                     {
+                     }
+                     player.Decks[deck.Id] = deck;
++                    RememberDeck(player, file, deck.Id);
+                 }
+                 catch
+                 {
+@@ -2105,18 +2113,9 @@
+             }
+         }
+ 
+-        void DeleteDeck(DeckInfo deck)
++        void DeleteDeck(Player player, DeckInfo deck)
+         {
+-            try
+-            {
+-                if (!string.IsNullOrEmpty(deck.File) && File.Exists(deck.File))
+-                {
+-                    File.Delete(deck.File);
+-                }
+-            }
+-            catch
+-            {
+-            }
++            DeleteDeckFile(player, deck);
+         }
+ 
+         void SortDecks(Player player, GameServerWebRequest request = null)
+--- a/GameServer.cs
++++ b/GameServer.cs
+@@ -138,6 +138,7 @@
+                 updateThread.SetApartmentState(ApartmentState.STA);
+                 updateThread.Start();
+ 
++                if (MultiplayerEnabled) HostRefreshChannel.Listen(RefreshPlayers);
+                 Console.WriteLine("Initialized");
+ 
+                 while (listener != null && tempListener == listener)
+@@ -167,7 +168,9 @@
+             thread.Start();
+         }
+ 
+-        void Process(HttpListenerContext context)
++        void Process(HttpListenerContext context) { WithLiveState(delegate { ProcessCore(context); }); }
++
++        void ProcessCore(HttpListenerContext context)
+         {
+             byte[] requestBuffer = null;
+             string actsHeader = null;
+@@ -257,6 +260,7 @@
+                             if (gameServerWebRequest.Player != null)
+                             {
+                                 gameServerWebRequest.Player.LastRequestTime = DateTime.UtcNow;
++                                RunPlayerAct(gameServerWebRequest, delegate {
+                                 switch (actName)
+                                 {
+                                     case "System.info":
+@@ -508,11 +512,13 @@
+                                         break;
+                                 }
+ 
++                                });
+                                 if (gameServerWebRequest.Player.RequiresSaving)
+                                 {
+                                     SavePlayerNow(gameServerWebRequest.Player);
+                                 }
+ 
++                                long refreshedRevision = AttachRefreshedState(gameServerWebRequest);
+                                 string jsonResponse = MiniJSON.Json.Serialize(gameServerWebRequest.Response);
+                                 StringBuilder stringBuilder = new StringBuilder();
+                                 stringBuilder.Append(@"{""code"":" + gameServerWebRequest.ErrorCode + @",""res"":[[" + actId + "," +
+@@ -558,6 +564,7 @@
+                                 context.Response.ContentLength64 = responseBuffer.Length;
+                                 context.Response.StatusCode = (int)HttpStatusCode.OK;
+                                 context.Response.OutputStream.Write(responseBuffer, 0, responseBuffer.Length);
++                                if (refreshedRevision != 0) Interlocked.Exchange(ref gameServerWebRequest.Player.Refresh.Delivered, refreshedRevision);
+                             }
+                         }
+ 
+--- a/Player.cs
++++ b/Player.cs
+@@ -8,7 +8,7 @@
+ 
+ namespace YgoMaster
+ {
+-    class Player
++    partial class Player
+     {
+         public string IP;
+         public DateTime LoginTime;
+@@ -344,6 +344,8 @@
+ 
+         Player player;
+ 
++        internal void AdoptContents(PlayerCards source) { cards = source.cards; }
++
+         public PlayerCards(Player player)
+         {
+             this.player = player;
+--- a/Net/NetServer.cs
++++ b/Net/NetServer.cs
+@@ -260,6 +260,12 @@
+         }
+ 
+         void OnMessage(NetClient client, NetMessage message)
++        {
++            if (GameServer == null) DispatchMessage(client, message);
++            else GameServer.WithLiveState(delegate { DispatchMessage(client, message); });
++        }
++
++        void DispatchMessage(NetClient client, NetMessage message)
+         {
+             switch (message.Type)
+             {
+--- a/YdkHelper.cs
++++ b/YdkHelper.cs
+@@ -125,6 +125,11 @@
+ 
+         public static void SaveDeck(DeckInfo deck)
+         {
++            File.WriteAllText(deck.File, SerializeDeck(deck));
++        }
++
++        public static string SerializeDeck(DeckInfo deck)
++        {
+             StringBuilder sb = new StringBuilder();
+             sb.AppendLine("#" + customYdkHeader + " " + MiniJSON.Json.Serialize(deck.ToDictionaryAccessory()));
+             sb.AppendLine("#main");
+@@ -154,7 +159,7 @@
+                     sb.AppendLine(ydkCardId.ToString());
+                 }
+             }
+-            File.WriteAllText(deck.File, sb.ToStringLF());
++            return sb.ToStringLF();
+         }
+ 
+         public static void LoadIdMap(string dataDir)

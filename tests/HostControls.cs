@@ -53,9 +53,11 @@ static class HostControls {
             form.Show();
             var buttons=form.Controls.OfType<Button>().ToArray();
             var action=buttons.Single(b=>b.Text=="開設主機");
+            var reload=buttons.Single(b=>b.Text=="重新整理主機");
             var join=buttons.Single(b=>b.Text=="加入主機");var invite=buttons.Single(b=>b.Text=="複製邀請碼");
             var net=form.Controls.OfType<ComboBox>().Single();net.Items.Add(loopback);net.SelectedItem=loopback;
             Until(()=>action.Enabled && join.Enabled);
+            Expect(!reload.Enabled,"Guest must not have host refresh");
             typeof(Lobby).GetField("dir",fields).SetValue(form,dir);
             action.PerformClick();
             Expect(action.Text=="結束主機" && action.Enabled,"Cannot end during preparation");
@@ -73,6 +75,10 @@ static class HostControls {
                         typeof(Lobby).GetField("server",fields).SetValue(form,Process.GetProcessById(host.Id));
                         typeof(Lobby).GetMethod("UpdateControls",fields).Invoke(form,null);
                         Expect(action.Text=="結束主機" && invite.Enabled,"Cannot end active host");
+                        Expect(reload.Enabled,"Host refresh unavailable");
+                        reload.PerformClick();
+                        Until(()=>reload.Enabled && form.Controls.OfType<Label>().Any(l=>l.Text=="fixture refreshed"));
+                        Expect(!host.HasExited && invite.Enabled,"Refreshing stopped host or discovery");
                         string game=Path.Combine(dir,"masterduel.exe");
                         File.Copy(Assembly.GetExecutingAssembly().Location,game,true);
                         using(var client=Process.Start(new ProcessStartInfo(game,"--host-fixture \""+ready+".client\""){UseShellExecute=false,CreateNoWindow=true})){

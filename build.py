@@ -94,6 +94,8 @@ def main():
         proc.check_returncode()
         subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "tests/catalog.ps1"),
                         str(BUILD / "game.zip")], check=True)
+        subprocess.run(["powershell.exe", "-NoProfile", "-File", str(ROOT / "tests/live-refresh.ps1"),
+                        str(BUILD / "game.zip")], check=True)
     print(dest, hashlib.sha256(dest.read_bytes()).hexdigest())
     print({group: len(shop[group]) for group in GROUPS})
 

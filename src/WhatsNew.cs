@@ -13,7 +13,9 @@ using System.Windows.Forms;
 // last version whose notes it showed in seen-version.txt of its profile folder. After an update the first start shows
 // every section newer than that, the newest first; a first install shows nothing. A PC that ran a version from
 // before this window existed has no such file: an older version's folder under "updates" (written by every start
-// that checks for updates) tells it apart from a first install, and it is shown the current version's section only.
+// that checks for updates) together with the saved game folder (written when the player first joined or hosted) tells
+// it apart from a first install, and it is shown the current version's section only. The updates folder alone would
+// not do: an older launcher started for the first time writes it and updates at once, before its lobby ever opened.
 static class WhatsNew {
     public sealed class Entry { public Version Version; public string Text; }
     public static List<Entry> Parse(string notes) {
@@ -41,7 +43,7 @@ static class WhatsNew {
     }
     public static bool RanBefore(string profile, Version current) {
         string updates = Path.Combine(profile, "updates");
-        if (!Directory.Exists(updates)) return false;
+        if (!Directory.Exists(updates) || !File.Exists(Path.Combine(profile, "game-dir"))) return false;
         Version v;
         return Directory.GetDirectories(updates).Any(d => Version.TryParse(Path.GetFileName(d), out v) && v < current);
     }

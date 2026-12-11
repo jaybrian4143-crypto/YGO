@@ -610,7 +610,13 @@ sealed class AdvisorForm : Form {
         base.OnKeyDown(e);
     }
     protected override void Dispose(bool disposing){if(disposing){timer.Dispose();tips.Dispose();if(game!=null)game.Dispose();if(textFont!=null)textFont.Dispose();}base.Dispose(disposing);}
+    // A dialog or message box of the launcher (the settings, the update notes, an error) disables every window of this
+    // thread while it is open, this panel included: clicks on it then only sound the system's error beep, and the panel
+    // over the game looks frozen though the dialog waits behind the game. The panel belongs to the game's screen, not to
+    // the launcher's dialogs, so it takes itself out of that: disabled from outside, it enables itself again.
+    internal bool Clickable{get{return IsWindowEnabled(Handle);}}
     protected override void WndProc(ref Message m){
+        if(m.Msg==WM_ENABLE && m.WParam==IntPtr.Zero){base.WndProc(ref m);EnableWindow(Handle,true);return;}
         if(m.Msg==WM_NCHITTEST){
             // The rim resizes: the system then runs the resize itself, as for a window with a sizing border.
             long at=m.LParam.ToInt64();
@@ -703,7 +709,9 @@ sealed class AdvisorForm : Form {
         log.AppendText(text.Replace("\r\n","\n").Replace("\n",Environment.NewLine));
     }
     // What the next question would carry, exactly as AdvisorPrompt.Compose builds it.
+    bool viewing;  // the window below is open: the panel stays usable beside it, so the button must not open a second
     void ShowInjected(){
+        if(viewing)return;
         string system,prompt;
         AdvisorPrompt.Compose(session.Latest,session.Ended,session.History,"（你的下一個問題）",out system,out prompt);
         using(var f=new Form{Text="每次提問附上的內容",StartPosition=FormStartPosition.CenterScreen,Size=new Size(760,720),
@@ -711,7 +719,8 @@ sealed class AdvisorForm : Form {
             var t=new TextBox{Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false,Dock=DockStyle.Fill,
                 Text=("[system]\n"+system+"\n\n[prompt]\n"+prompt).Replace("\r\n","\n").Replace("\n",Environment.NewLine)};
             f.Controls.Add(t);
-            f.ShowDialog(this);
+            viewing=true;
+            try{f.ShowDialog(this);}finally{viewing=false;}
         }
     }
     // Every 500 ms while wanted: follow the game window; hide while the game is minimized or another program is in front.
@@ -826,8 +835,10 @@ sealed class AdvisorForm : Form {
     internal const int CancelAfterMs=700;
     internal const int HTLEFT=10,HTRIGHT=11,HTTOP=12,HTTOPLEFT=13,HTTOPRIGHT=14,HTBOTTOM=15,HTBOTTOMLEFT=16,HTBOTTOMRIGHT=17;
     internal const int WMSZ_LEFT=1,WMSZ_RIGHT=2,WMSZ_TOP=3,WMSZ_TOPLEFT=4,WMSZ_TOPRIGHT=5,WMSZ_BOTTOM=6,WMSZ_BOTTOMLEFT=7,WMSZ_BOTTOMRIGHT=8;
-    const int WM_NCLBUTTONDOWN=0xA1,HTCAPTION=2,WM_NCHITTEST=0x84,WM_SIZING=0x214,WM_MOVING=0x216,WM_ENTERSIZEMOVE=0x231,WM_EXITSIZEMOVE=0x232;
+    const int WM_ENABLE=0x0A,WM_NCLBUTTONDOWN=0xA1,HTCAPTION=2,WM_NCHITTEST=0x84,WM_SIZING=0x214,WM_MOVING=0x216,WM_ENTERSIZEMOVE=0x231,WM_EXITSIZEMOVE=0x232;
     [DllImport("user32.dll")] static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] static extern bool EnableWindow(IntPtr window,bool enable);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window,int message,IntPtr wParam,IntPtr lParam);
     [StructLayout(LayoutKind.Sequential)] struct RECT{public int Left,Top,Right,Bottom;}
     [StructLayout(LayoutKind.Sequential)] struct POINT{public int X,Y;}

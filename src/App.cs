@@ -159,10 +159,13 @@ sealed class Lobby : Form {
         if(target==null)throw new IOException("找不到主機。請確認雙方已連上同一網路且朋友已開設主機。");
         if(!target.Compatible)throw new IOException("雙方版本或商店不同。請先從同一個GitHub Release下載相同版本。");
         var game=SelectGame();status.Text="正在連線至 "+target.Address;
+        // A host that cannot be reached changes nothing here: the game can still be reopened on the connection it has.
+        await Task.Run(()=>{
+            if(!Beacon.PortOpen(target.Address,4988) || !Beacon.PortOpen(target.Address,4989))throw new IOException("已找到主機，但遊戲連接埠4988或4989無法連線。");
+        });
         // The connection is about to be rewritten: until the game has started on it, there is nothing to reopen.
         client=null;
         await Task.Run(()=>{
-            if(!Beacon.PortOpen(target.Address,4988) || !Beacon.PortOpen(target.Address,4989))throw new IOException("已找到主機，但遊戲連接埠4988或4989無法連線。");
             Game.Install(game);Game.Configure(game,target.Address,false);
             Game.Start(Path.Combine(Game.Mod(game),"YgoMasterClient.exe"),false).Dispose();
         });

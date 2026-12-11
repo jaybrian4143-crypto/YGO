@@ -207,6 +207,7 @@ namespace YgoMasterClient
         }
 
         const int KindLink = 42, KindLinkEffect = 43;
+        public bool KindKnown(int id) { Entry e; return cards.TryGetValue(id, out e) && e.PropA != 0; }
         public bool IsLink(int id)
         {
             Entry e;
@@ -321,7 +322,9 @@ namespace YgoMasterClient
                 bool spellZone = c.Pos >= 7;
                 if (!c.FaceUp) s.Append(" [set" + (spellZone ? "" : c.Defense ? ", face-down DEF" : "") + "]");
                 // A Link Monster has no DEF and no Defense Position; the engine still reports a second number for it.
-                else if (!spellZone && text.IsLink(c.CardId)) s.Append(" [ATK " + c.Atk + "]");
+                // A card whose kind is not known (no card data loaded) may be one: in Attack Position it shows its
+                // ATK alone. In Defense Position it cannot be a Link Monster.
+                else if (!spellZone && (text.IsLink(c.CardId) || (!c.Defense && !text.KindKnown(c.CardId)))) s.Append(" [ATK " + c.Atk + "]");
                 else if (!spellZone) s.Append(" [" + (c.Defense ? "DEF" : "ATK") + " " + c.Atk + "/" + c.Def + "]");
             }
             return s + zone;

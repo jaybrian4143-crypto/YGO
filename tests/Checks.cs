@@ -227,6 +227,9 @@ static class Checks {
         Directory.CreateDirectory(Path.Combine(profile,"updates","1.0.9"));
         Expect(!WhatsNew.RanBefore(profile,new Version("1.0.9")),"The current version's own folder counted as an earlier version");
         Directory.CreateDirectory(Path.Combine(profile,"updates","1.0.8"));
+        // An older launcher that updated on its very first start left its folder, but nobody has played here yet.
+        Expect(!WhatsNew.RanBefore(profile,new Version("1.0.9")),"A first start that updated at once counted as earlier use");
+        File.WriteAllText(Path.Combine(profile,"game-dir"),"x");
         WhatsNew.Mark(profile,new Version("1.0.9"));
         Expect(WhatsNew.RanBefore(profile,new Version("1.0.9")) && WhatsNew.Seen(profile)==new Version("1.0.9"),"Update notes state not kept");
         // The launcher carries the notes, with a section for the version it is built as.
@@ -632,7 +635,8 @@ static class Checks {
         // stdin as written, with no BOM in front, and a model name that cmd would parse is refused.
         // Every run of the CLI started here has its background updater turned off: that updater opens a console window.
         // The child compares the one variable itself and answers by exit code: no environment text is read or shown.
-        using(var p=LlmAntigravity.Start("/d /c if \"%"+LlmAntigravity.NoUpdate+"%\"==\"true\" (exit 0) else (exit 3)",dir)){
+        // The name is written out here, not taken from the launcher's constant: a misspelt constant must fail.
+        using(var p=LlmAntigravity.Start("/d /c if \"%AGY_CLI_DISABLE_AUTO_UPDATE%\"==\"true\" (exit 0) else (exit 3)",dir)){
             bool ended=p.WaitForExit(10000);
             if(!ended)LlmClaudeCode.KillTree(p.Id);
             Expect(ended && p.ExitCode==0,"Antigravity updater not turned off");
@@ -856,6 +860,17 @@ static class Checks {
                 Expect(!on("send") && !on("next"),"Advice buttons on before the duel's first board");
                 hub.Snapshot(new AdvisorSnapshot{Pid=gamePid,Seat=0,Turn=1,Phase=1,MyTurn=true,Duel="k1",Deck="DECK-K",Situation="BOARD-K",Received=DateTime.Now});
                 Expect(on("send") && on("next"),"Advice buttons off with the duel's board in");
+                // A dialog of the launcher open on the same thread (here one that closes itself once shown): the panel,
+                // shown far off the screen, still takes clicks.
+                form.Location=new System.Drawing.Point(-4000,-4000);form.Show();
+                bool during=false;
+                using(var dialog=new System.Windows.Forms.Form{StartPosition=System.Windows.Forms.FormStartPosition.Manual,
+                    Location=new System.Drawing.Point(-4000,-3000),ShowInTaskbar=false}){
+                    dialog.Shown+=(s,e)=>{during=form.Clickable;dialog.Close();};
+                    dialog.ShowDialog();
+                }
+                Expect(during && form.Clickable,"Advice panel disabled by a dialog of the launcher");
+                form.Hide();
             }
         }
         // The pipe: well-formed board messages reach the advice window, anything else is refused, a second gateway cannot

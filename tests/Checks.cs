@@ -201,12 +201,12 @@ static class Checks {
                "ChatGPT 403 or cut-off reply read as a refusal");
         Console.WriteLine("LLM refusal checks passed");
     }
-    // Thinking levels on the three API key routes: medium, high and xhigh, the first by default, and no request field
-    // that asks for a fast mode. The ChatGPT plan route keeps its fixed level.
+    // Thinking levels on the three API key routes, the ChatGPT plan route and Antigravity: medium, high and xhigh, the
+    // first by default, and no request field that asks for a fast mode.
     static void CheckLevels(string dir){
         var s=new LlmSettings(Path.Combine(dir,"llm-api-levels")){Route="openai"};
         Expect(s.Effort("anthropic")=="medium" && s.Effort("openai")=="medium" && s.Effort("gemini")=="medium" &&
-               s.Effort(LlmChatGpt.Route)=="" && s.Effort(LlmAntigravity.Route)=="","API default thinking level");
+               s.Effort(LlmChatGpt.Route)=="medium" && s.Effort(LlmAntigravity.Route)=="medium","API default thinking level");
         // A level the route does not offer (the subscription route's max, the old low) is not taken.
         s.SetEffort("openai","xhigh");s.SetEffort("anthropic","max");s.SetEffort("gemini","low");
         Expect(s.Effort("openai")=="xhigh" && s.Effort("anthropic")=="medium" && s.Effort("gemini")=="medium" &&
@@ -222,8 +222,39 @@ static class Checks {
                    Equals(LlmJson.Obj(openai,"reasoning")["effort"],level) && Equals(openai["service_tier"],"default") &&
                    Equals(LlmJson.Obj(gemini,"generation_config")["thinking_level"],level) && !gemini.ContainsKey("service_tier"),"API request at thinking level "+level);
         }
+        // The ChatGPT plan route: the chosen level, medium when none or an unknown one is given, never a tier.
+        Func<string,object> planLevel=level=>LlmJson.Obj(LlmJson.Parse(LlmChatGpt.Body("gpt-6.2-sol","R","S",level)),"reasoning")["effort"];
         var plan=LlmJson.Parse(LlmChatGpt.Body("gpt-6.2-sol","R","S"));
-        Expect(Equals(LlmJson.Obj(plan,"reasoning")["effort"],"low") && !plan.ContainsKey("service_tier"),"ChatGPT plan request level or tier");
+        Expect(Equals(LlmJson.Obj(plan,"reasoning")["effort"],"medium") && !plan.ContainsKey("service_tier") &&
+               LlmRoutes.ApiEfforts.All(l=>Equals(planLevel(l),l)) && Equals(planLevel("low"),"medium"),"ChatGPT plan request level or tier");
+        Expect(Throws(()=>LlmChatGpt.Reply(new LlmProviders.HttpReply{Status=400,Body="{\"error\":{\"code\":\"subscription_sharing_unsupported_capability\",\"param\":\"reasoning.effort\"}}"}),true,"調低思考程度"),
+               "A level the ChatGPT plan turns down gives no advice");
+        // Antigravity: the level is the end of the model name agy is given.
+        Expect(LlmAntigravity.Slug("gemini-4-hydrogen","medium")=="gemini-4-hydrogen-medium" && LlmAntigravity.Slug("gemini-4-hydrogen-low","xhigh")=="gemini-4-hydrogen-xhigh" &&
+               LlmAntigravity.Slug("typed-model-low","high")=="typed-model-high" && LlmAntigravity.Slug("gemini-pro-orchestrator","high")=="gemini-pro-orchestrator" &&
+               LlmAntigravity.Family("gemini-4-hydrogen-low")=="gemini-4-hydrogen" && LlmAntigravity.Family("typed-model-low")=="typed-model-low","Antigravity model name for a level");
+        var saved=new LlmSettings(Path.Combine(dir,"llm-agy-levels")){Route=LlmAntigravity.Route};
+        saved.SetModel(LlmAntigravity.Route,"claude-opus-5-5-low");saved.SetEffort(LlmAntigravity.Route,"high");
+        Expect(saved.Model(LlmAntigravity.Route)=="claude-opus-5-5" && LlmRoutes.Label(saved).EndsWith("claude-opus-5-5 · 思考程度high"),"Antigravity saved model: "+LlmRoutes.Label(saved));
+        // A setting saved before the level became a choice: the level in the name is kept when still offered, and it
+        // is the name agy gets; the old low becomes medium.
+        var old=new LlmSettings(Path.Combine(dir,"llm-agy-old")){Route=LlmAntigravity.Route};
+        old.SetModel(LlmAntigravity.Route,"gemini-4-hydrogen-high");
+        Expect(old.Effort(LlmAntigravity.Route)=="high" && LlmAntigravity.Slug(old.Model(LlmAntigravity.Route),old.Effort(LlmAntigravity.Route))=="gemini-4-hydrogen-high",
+               "Antigravity level of an older setting lost: "+old.Effort(LlmAntigravity.Route));
+        old.SetModel(LlmAntigravity.Route,"gemini-4-hydrogen-low");
+        Expect(old.Effort(LlmAntigravity.Route)=="medium","Antigravity old low level kept");
+        old.SetEffort(LlmAntigravity.Route,"xhigh");old.SetModel(LlmAntigravity.Route,"gemini-4-hydrogen-high");
+        Expect(old.Effort(LlmAntigravity.Route)=="xhigh","Antigravity saved level overridden by the model name");
+        // A name the level is not added to shows no level.
+        old.SetModel(LlmAntigravity.Route,"gemini-pro-orchestrator");
+        Expect(!LlmRoutes.LevelApplies(LlmRoutes.Find(LlmAntigravity.Route),"gemini-pro-orchestrator") && LlmRoutes.Label(old).EndsWith("gemini-pro-orchestrator") &&
+               LlmRoutes.LevelApplies(LlmRoutes.Find(LlmAntigravity.Route),"gemini-4-neon") && LlmRoutes.LevelApplies(LlmRoutes.Find("openai"),"typed") &&
+               LlmRoutes.LevelApplies(LlmRoutes.Find(LlmAntigravity.Route),"typed-model-medium") && LlmRoutes.LevelApplies(LlmRoutes.Find(LlmAntigravity.Route),"typed-model-high"),
+               "Antigravity level shown for a name it is not added to: "+LlmRoutes.Label(old));
+        Expect(LlmProviders.EffortProblem(LlmAntigravity.Route,"claude-opus-5-5","xhigh")!=null && LlmProviders.EffortProblem(LlmAntigravity.Route,"gemini-4-carbon-low","xhigh")!=null &&
+               LlmProviders.EffortProblem(LlmAntigravity.Route,"gemini-4-neon","xhigh")==null && LlmProviders.EffortProblem(LlmAntigravity.Route,"claude-opus-5-5","high")==null &&
+               Throws(()=>LlmProviders.For(LlmAntigravity.Route,"claude-sonnet-5-5",null,null,"xhigh"),true,"最高是high"),"Antigravity xhigh on a model that stops at high");
         // Gemini: xhigh only on the models that have it; a model the player typed goes to the API as it is.
         Expect(LlmProviders.EffortProblem("gemini","gemini-4-carbon","xhigh")!=null && LlmProviders.EffortProblem("gemini","gemini-3.8-flash","xhigh")!=null &&
                LlmProviders.EffortProblem("gemini","gemini-4-carbon","high")==null && LlmProviders.EffortProblem("gemini","gemini-4-hydrogen","xhigh")==null &&
@@ -236,8 +267,9 @@ static class Checks {
         LlmRoute api=LlmRoutes.Find("openai"),sub=LlmRoutes.Find("claude-code");
         Expect(LlmSettingsForm.EffortNote(api,"medium").StartsWith("預設") && LlmSettingsForm.EffortNote(api,"xhigh").Contains("API費用") &&
                LlmSettingsForm.EffortNote(sub,"high").Contains("Claude方案額度") && LlmSettingsForm.EffortNote(sub,"max").Contains("10分鐘") &&
-               LlmSettingsForm.EffortNote(LlmRoutes.Find(LlmChatGpt.Route),null).Contains("固定為low") &&
-               LlmSettingsForm.EffortNote(LlmRoutes.Find(LlmAntigravity.Route),null).Contains("模型名稱"),"Thinking level note");
+               LlmSettingsForm.EffortNote(LlmRoutes.Find(LlmChatGpt.Route),"high").Contains("ChatGPT方案額度") &&
+               LlmSettingsForm.EffortNote(LlmRoutes.Find(LlmAntigravity.Route),"xhigh").Contains("Antigravity額度") &&
+               LlmRoutes.All.All(r=>r.Efforts!=null && r.Efforts[0]=="medium"),"Thinking level note");
         Console.WriteLine("LLM thinking level checks passed");
     }
     // The advice panel's own geometry: where it starts, the size the player set, and the rim that resizes it.
@@ -411,7 +443,7 @@ static class Checks {
         // Thinking level: only where the route offers a choice; medium unless the player saved another offered level.
         string levelProfile=Path.Combine(dir,"llm-levels");
         var levels=new LlmSettings(levelProfile){Route="claude-code"};
-        Expect(levels.Effort("claude-code")=="medium" && levels.Effort(LlmChatGpt.Route)=="" &&
+        Expect(levels.Effort("claude-code")=="medium" && levels.Effort("no-such-route")=="" &&
                LlmRoutes.Label(levels)=="Claude訂閱 · claude-opus-5-5 · 思考程度medium","Default thinking level");
         levels.SetEffort("claude-code","low");Expect(levels.Effort("claude-code")=="medium","Thinking level low accepted");
         levels.SetEffort("claude-code","high");levels.Save();levels.Save();

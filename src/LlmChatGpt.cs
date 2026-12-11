@@ -447,22 +447,23 @@ static class LlmChatGpt {
     }
 
     // ---- Inference ----
-    // Responses API on the player's plan: rules as instructions, the question as the only input item, low effort,
-    // store off and streaming on (both required on this route), and none of the fields the preview rejects. The level
-    // stays at low, with no choice in the settings: the route's documentation lists no effort values (read 2026-12-11),
-    // and a value it turns down would fail every question. service_tier is not sent either: the route does not document
-    // the field.
-    public static string Body(string model,string system,string prompt){
+    // Responses API on the player's plan: rules as instructions, the question as the only input item, store off and
+    // streaming on (both required on this route), and none of the fields the preview rejects. The thinking level is
+    // reasoning.effort, the player's choice of medium, high or xhigh as on the API key route (the player's decision,
+    // 2026-12-11). The route's documentation lists no effort values (read 2026-12-11) and no level has been sent to
+    // it for real; a level it turns down comes back as subscription_sharing_unsupported_capability, which Problem
+    // answers with advice to lower the level. service_tier is not sent: the route does not document the field.
+    public static string Body(string model,string system,string prompt,string effort=LlmRoutes.DefaultApiEffort){
         return LlmJson.Write(LlmJson.O("model",model,"instructions",system,"input",new object[]{LlmJson.O("role","user","content",prompt)},
-            "reasoning",LlmJson.O("effort","low"),"store",false,"stream",true));
+            "reasoning",LlmJson.O("effort",LlmRoutes.ApiEffort(effort)),"store",false,"stream",true));
     }
-    public static string Ask(string profile,string model,string system,string prompt,int timeoutMs,string clientId=null){
+    public static string Ask(string profile,string model,string system,string prompt,int timeoutMs,string clientId=null,string effort=LlmRoutes.DefaultApiEffort){
         var clock=Stopwatch.StartNew();
         string token=AccessToken(profile,timeoutMs,clientId);
         if(LlmCall.Cancelled)throw LlmCall.Stopped();
         int left=timeoutMs-(int)clock.ElapsedMilliseconds;
         if(left<500)throw new LlmException("等待模型回覆逾時。",false);
-        try{return Reply(LlmProviders.Send("POST",ResponsesUrl,Bearer(token),"application/json","text/event-stream",Body(model,system,prompt),left,ReadEvents),token);}
+        try{return Reply(LlmProviders.Send("POST",ResponsesUrl,Bearer(token),"application/json","text/event-stream",Body(model,system,prompt,effort),left,ReadEvents),token);}
         catch(LlmException e){throw Scrub(e,token);}
     }
     static Dictionary<string,string> Bearer(string token){return new Dictionary<string,string>{{"Authorization","Bearer "+token}};}
@@ -555,7 +556,8 @@ static class LlmChatGpt {
                 return new LlmException("已達ChatGPT方案的用量上限（可能是方案本身或YGO-LAN的上限），LLM建議暫時無法使用。請到 "+UsageUrl+" 查看。",true);
             case "subscription_sharing_user_not_eligible":return new LlmException("這個ChatGPT帳號、工作區或政策目前不能在此使用ChatGPT方案"+d,true);
             case "subscription_sharing_unsupported_capability":
-                return new LlmException("ChatGPT方案不支援這個請求的設定（"+(param.Length>0?param:"未指明")+"），可能是所選模型不支援"+d,true);
+                return new LlmException("ChatGPT方案不支援這個請求的設定（"+(param.Length>0?param:"未指明")+"），可能是所選模型不支援"+
+                    (param.StartsWith("reasoning")?"；請在「LLM建議設定」調低思考程度":"")+d,true);
             case "subscription_sharing_route_not_supported":return new LlmException("ChatGPT方案不支援這個API路徑"+d,true);
             case "subscription_sharing_invalid_user":return new LlmException("ChatGPT無法驗證這個登入，請在「LLM建議設定」重新登入"+d,true);
             case "chatpass_v2_scope_not_authorized":case "chatpass_v2_invalid_authorization_context":

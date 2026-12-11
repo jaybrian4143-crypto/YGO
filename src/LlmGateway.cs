@@ -77,7 +77,7 @@ static class LlmRoutes {
         // Default from the SIWC inference guide's example request; the list is replaced by the account's own catalog
         // (GET /v1/models) once signed in.
         new LlmRoute{Id=LlmChatGpt.Route,Name="ChatGPT方案（Sign in with ChatGPT）",NeedsKey=false,DefaultModel="gpt-6.2-sol",
-            Models=new[]{"gpt-6.2-sol","gpt-6.2-astra","gpt-6.1-terra","gpt-6-luna"},
+            Models=new[]{"gpt-6.2-sol","gpt-6.2-astra","gpt-6.1-terra","gpt-6-luna"},Efforts=ApiEfforts,
             Note="以你自己的ChatGPT帳號登入（Sign in with ChatGPT），LLM建議的請求使用你的ChatGPT方案額度，YGO-LAN不另外收費。登入資訊以Windows帳戶加密存在這台電腦，不會送往主機。"},
         new LlmRoute{Id="gemini",Name="Gemini API（API key）",NeedsKey=true,DefaultModel="gemini-4-hydrogen",
             Models=new[]{"gemini-4-hydrogen","gemini-4-carbon","gemini-4-neon","gemini-3.8-flash"},Efforts=ApiEfforts,
@@ -85,10 +85,12 @@ static class LlmRoutes {
         new LlmRoute{Id="claude-code",Name="Claude訂閱（本機Claude Code）",NeedsKey=false,DefaultModel="claude-opus-5-5",
             Models=new[]{"claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5"},Efforts=LlmClaudeCode.Efforts,
             Note="使用這台電腦上你已登入的Claude Code（claude.exe），所有工具皆停用；啟動器不讀取也不保存其登入資訊。每次提問另需約2秒啟動時間。"},
-        // Slugs from `agy models` (agy 1.5.26, 2026-12-08); the slug carries the reasoning effort.
-        new LlmRoute{Id=LlmAntigravity.Route,Name="Antigravity方案（本機Antigravity CLI）",NeedsKey=false,DefaultModel="gemini-4-hydrogen-low",
-            Models=new[]{"gemini-4-hydrogen-low","gemini-4-neon-low","gemini-4-carbon-low","claude-sonnet-5-5-low","claude-opus-5-5-low"},
-            Note="使用這台電腦上你已登入的Antigravity CLI（agy.exe），工具由權限規則與hook封鎖並逐次檢查；啟動器不讀取其登入資訊。每次提問約需6至10秒。"},
+        // Model families from `agy models` (agy 1.5.28, 2026-12-11). agy names a model with its reasoning effort at the
+        // end ("gemini-4-hydrogen-medium"); the list holds the names without it and LlmAntigravity.Slug adds the chosen
+        // level.
+        new LlmRoute{Id=LlmAntigravity.Route,Name="Antigravity方案（本機Antigravity CLI）",NeedsKey=false,DefaultModel="gemini-4-hydrogen",
+            Models=LlmAntigravity.Families,Efforts=ApiEfforts,
+            Note="使用這台電腦上你已登入的Antigravity CLI（agy.exe），工具由權限規則與hook封鎖並逐次檢查；啟動器不讀取其登入資訊。每次提問另需數秒啟動時間。"},
     };
     public static LlmRoute Find(string id){return All.FirstOrDefault(r=>r.Id==id);}
     // "Claude API · claude-opus-5-5": the saved route's name without the note in brackets, then its model, then the
@@ -98,7 +100,12 @@ static class LlmRoutes {
         if(r==null)return "";
         int cut=r.Name.IndexOf('（');
         string label=(cut>0?r.Name.Substring(0,cut):r.Name)+" · "+settings.Model(r.Id);
-        return r.Efforts==null?label:label+" · 思考程度"+settings.Effort(r.Id);
+        return LevelApplies(r,settings.Model(r.Id))?label+" · 思考程度"+settings.Effort(r.Id):label;
+    }
+    // False where the route has no choice of level, or the model is an Antigravity name the level is not added to
+    // (LlmAntigravity.Slug): the settings dialog and the label then show no level.
+    public static bool LevelApplies(LlmRoute r,string model){
+        return r!=null && r.Efforts!=null && (r.Id!=LlmAntigravity.Route || LlmAntigravity.Leveled(model));
     }
 }
 
@@ -155,7 +162,8 @@ sealed class LlmSettings {
         }finally{try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
     }
     public string Model(string route){
-        string m;if(models.TryGetValue(route,out m) && m.Length>0)return m;
+        // An Antigravity model saved before the level became a choice ("gemini-4-hydrogen-low") is shown as its family.
+        string m;if(models.TryGetValue(route,out m) && m.Length>0)return route==LlmAntigravity.Route?LlmAntigravity.Family(m):m;
         var r=LlmRoutes.Find(route);return r==null?"":r.DefaultModel;
     }
     public void SetModel(string route,string model){models[route]=model.Trim();}
@@ -164,7 +172,13 @@ sealed class LlmSettings {
     public string Effort(string route){
         var r=LlmRoutes.Find(route);
         if(r==null || r.Efforts==null)return "";
-        string e;return efforts.TryGetValue(route,out e) && Array.IndexOf(r.Efforts,e)>=0?e:r.Efforts[0];
+        string e;if(efforts.TryGetValue(route,out e) && Array.IndexOf(r.Efforts,e)>=0)return e;
+        // An Antigravity setting saved before the level became a choice has it at the end of the model name: a level
+        // still offered is kept ("gemini-4-hydrogen-high" stays high), the old low becomes the default.
+        string m;
+        if(route==LlmAntigravity.Route && !efforts.ContainsKey(route) && models.TryGetValue(route,out m) &&
+           Array.IndexOf(r.Efforts,LlmAntigravity.LevelOf(m))>=0)return LlmAntigravity.LevelOf(m);
+        return r.Efforts[0];
     }
     public void SetEffort(string route,string effort){efforts[route]=effort;}
     public bool HasKey(string route){return keys.ContainsKey(route);}
@@ -369,14 +383,17 @@ static class LlmProviders {
             string level=LlmClaudeCode.Effort(effort);
             return (system,prompt,timeout)=>LlmClaudeCode.Ask(model,level,system,prompt,timeout);
         }
-        if(route==LlmAntigravity.Route)return (system,prompt,timeout)=>LlmAntigravity.Ask(model,system,prompt,timeout);
-        if(route==LlmChatGpt.Route){
-            if(string.IsNullOrEmpty(profile))throw new LlmException("找不到ChatGPT登入資料的位置。",true);
-            return (system,prompt,timeout)=>LlmChatGpt.Ask(profile,model,system,prompt,timeout,account);
-        }
-        if(!ValidKey(key))throw new LlmException("尚未儲存可用的API key，請在「LLM建議設定」輸入。",true);
         string apiLevel=LlmRoutes.ApiEffort(effort),unsupported=EffortProblem(route,model,apiLevel);
         if(unsupported!=null)throw new LlmException(unsupported,true);
+        if(route==LlmAntigravity.Route){
+            string slug=LlmAntigravity.Slug(model,apiLevel);
+            return (system,prompt,timeout)=>LlmAntigravity.Ask(slug,system,prompt,timeout);
+        }
+        if(route==LlmChatGpt.Route){
+            if(string.IsNullOrEmpty(profile))throw new LlmException("找不到ChatGPT登入資料的位置。",true);
+            return (system,prompt,timeout)=>LlmChatGpt.Ask(profile,model,system,prompt,timeout,account,apiLevel);
+        }
+        if(!ValidKey(key))throw new LlmException("尚未儲存可用的API key，請在「LLM建議設定」輸入。",true);
         if(route=="anthropic")return Scrubbed(key,(system,prompt,timeout)=>AnthropicReply(Post("https://api.anthropic.com/v1/messages",AnthropicHeaders(key,model),AnthropicBody(model,system,prompt,apiLevel),timeout),key));
         if(route=="openai")return Scrubbed(key,(system,prompt,timeout)=>OpenAIReply(Post("https://api.openai.com/v1/responses",
             new Dictionary<string,string>{{"Authorization","Bearer "+key}},OpenAIBody(model,system,prompt,apiLevel),timeout),key));
@@ -392,6 +409,9 @@ static class LlmProviders {
     public static string EffortProblem(string route,string model,string effort){
         if(route=="gemini" && effort=="xhigh" && Array.IndexOf(GeminiHighOnly,model)>=0)
             return model+"的思考程度最高是high。請在「LLM建議設定」改選high，或改用gemini-4-hydrogen、gemini-4-neon。";
+        // Antigravity: `agy models` lists no xhigh for these families (agy 1.5.28, 2026-12-11).
+        if(route==LlmAntigravity.Route && effort=="xhigh" && Array.IndexOf(LlmAntigravity.HighOnly,LlmAntigravity.Family(model))>=0)
+            return LlmAntigravity.Family(model)+"在Antigravity的思考程度最高是high。請在「LLM建議設定」改選high，或改用gemini-4-hydrogen、gemini-4-neon。";
         return null;
     }
     // Error text is shown in the advice window and may be kept in a transcript; a key a provider echoes back (whole or

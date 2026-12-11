@@ -36,6 +36,27 @@ static class LlmAntigravity {
     static readonly object Gate=new object();
     static readonly Regex ModelName=new Regex(@"^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}\z");
 
+    // agy puts the reasoning effort at the end of a model's name: "gemini-4-hydrogen-medium". The settings hold the
+    // name without it (the family) and the level as a choice of its own; Slug joins them for --model. A name the
+    // player typed that already ends in a level has it replaced; one that is neither a listed family nor ends in a
+    // level (agy also lists "gemini-pro-orchestrator") goes to agy as it is, and the level does not apply to it.
+    public static readonly string[] Families={"gemini-4-hydrogen","gemini-4-neon","gemini-4-carbon","claude-sonnet-5-5","claude-opus-5-5"};
+    // Families `agy models` lists up to high only (agy 1.5.28, 2026-12-11).
+    public static readonly string[] HighOnly={"gemini-4-carbon","claude-sonnet-5-5","claude-opus-5-5"};
+    static readonly Regex Level=new Regex(@"-(low|medium|high|xhigh)\z");
+    public static string Family(string model){
+        string f=Level.Replace(model??"","");
+        return Array.IndexOf(Families,f)>=0?f:model??"";
+    }
+    public static string Slug(string model,string effort){
+        model=model??"";
+        if(Level.IsMatch(model))return Level.Replace(model,"-"+effort);
+        return Array.IndexOf(Families,model)>=0?model+"-"+effort:model;
+    }
+    // Whether the level reaches agy for this name (Slug changes it); false for a name that goes as it is.
+    public static bool Leveled(string model){return Level.IsMatch(model??"") || Array.IndexOf(Families,model)>=0;}
+    // The level at the end of a name, or null: how a setting saved before the level became a choice kept it.
+    public static string LevelOf(string model){var m=Level.Match(model??"");return m.Success?m.Groups[1].Value:null;}
     public static string Find(){return LlmClaudeCode.Which("agy.exe",Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"agy\bin"));}
     // The line cmd.exe runs. cmd parses it, so the model, which the player may type, must match a plain pattern, and the
     // paths are always quoted and may not hold "%" (cmd expands it even inside quotes).

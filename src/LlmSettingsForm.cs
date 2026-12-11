@@ -67,6 +67,7 @@ sealed class LlmSettingsForm : Form {
         route.SelectedIndexChanged+=(s,e)=>ShowRoute();
         account.SelectedIndexChanged+=(s,e)=>PickAccount();
         effort.SelectedIndexChanged+=(s,e)=>ShowEffort();
+        model.TextChanged+=(s,e)=>ShowEffort();
         forget.Click+=(s,e)=>Forget();
         test.Click+=async (s,e)=>await Test();
         signIn.Click+=async (s,e)=>await SignIn();
@@ -108,7 +109,7 @@ sealed class LlmSettingsForm : Form {
             effort.SelectedItem=effort.Items.OfType<EffortItem>().FirstOrDefault(i=>i.Level==chosen)??effort.Items[0];
         }else{
             // No choice on this route: the disabled box says what holds instead.
-            effort.Items.Add(OnChatGpt?"low（固定）":"依模型名稱");effort.SelectedIndex=0;
+            effort.Items.Add("（無）");effort.SelectedIndex=0;
         }
         ShowEffort();
         note.Text=r.Note+Environment.NewLine+"對局中按F9開關建議視窗。每次提問會附上目前的公開局面、時間軸與你的牌組，看不到對手的手牌與牌組；LLM只提供建議，不會操作遊戲。"+
@@ -131,11 +132,14 @@ sealed class LlmSettingsForm : Form {
     // Beside the level: what the chosen one costs in waiting and in API charges or plan usage, or why the route has no
     // choice. Two short lines; the longest wait is in the note below.
     void ShowEffort(){
-        effortState.Text=shown==null?"":EffortNote(shown,EffortText());
+        // An Antigravity model name the level is not added to: the box is disabled and the line says so.
+        bool applies=shown==null || !OnLevels || LlmRoutes.LevelApplies(shown,ModelText());
+        effort.Enabled=OnLevels && !busy && applies;
+        effortState.Text=shown==null?"":applies?EffortNote(shown,EffortText()):"這個模型名稱不套用思考程度（不在清單中，也不以等級結尾）。";
     }
     internal static string EffortNote(LlmRoute r,string level){
-        if(r.Efforts==null)return r.Id==LlmChatGpt.Route?"這個接入方式固定為low：官方文件沒有列出可選的等級。":"等級由模型名稱決定（例如結尾的low）。";
-        string cost=r.NeedsKey?"API費用":"Claude方案額度";
+        if(r.Efforts==null)return "這個接入方式沒有可選的等級。";
+        string cost=r.NeedsKey?"API費用":r.Id==LlmChatGpt.Route?"ChatGPT方案額度":r.Id==LlmAntigravity.Route?"Antigravity額度":"Claude方案額度";
         if(level==r.Efforts[0])return "預設。等級越高，回覆越慢，也越耗用"+cost+"。";
         if(level=="max")return "比"+r.Efforts[0]+"慢、更耗額度；曾有一次超過10分鐘仍未回答。";
         return "回覆通常比"+r.Efforts[0]+"慢，也更耗用"+cost+"。";
@@ -234,7 +238,7 @@ sealed class LlmSettingsForm : Form {
     void Busy(bool on){
         busy=on;
         test.Enabled=save.Enabled=cancel.Enabled=route.Enabled=account.Enabled=signIn.Enabled=!on;
-        effort.Enabled=!on && OnLevels;  // stays disabled on a route without a choice
+        effort.Enabled=!on && OnLevels && LlmRoutes.LevelApplies(shown,ModelText());  // stays disabled without a choice
         var r=Selected;
         if(!on)test.Enabled=r!=null;
         forget.Enabled=!on && r!=null && r.NeedsKey && settings.HasKey(r.Id);
@@ -402,7 +406,7 @@ sealed class LlmSettingsForm : Form {
         "LLM建議只在你送出問題時呼叫；若Google判定違規，可能停用你的Antigravity存取（可申訴，不影響Google帳號）。\n\n"+
         "YGO-LAN以權限規則與hook封鎖所有工具並逐次檢查，模型若嘗試使用工具，這次回答會被拒絕。"+
         "你在Antigravity設定的MCP伺服器工具仍可能列在模型可見的工具清單中。\n\n"+
-        "每次提問約需6至10秒；每次執行在本機產生的對話紀錄（約600 KB）會在回覆後立即刪除。";
+        "每次執行在本機產生的對話紀錄（約600 KB）會在回覆後立即刪除。";
     public bool AntigravityNotice(){
         using(var f=new Form{Text="Antigravity CLI",FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,MinimizeBox=false,
             StartPosition=FormStartPosition.CenterParent,AutoScaleMode=AutoScaleMode.Dpi,Font=Font,ClientSize=new Size(440,352)}){

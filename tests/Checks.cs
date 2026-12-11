@@ -847,6 +847,8 @@ static class Checks {
         Expect(!prompt.Contains("Q3") && prompt.Contains("Q4") && prompt.Contains("A9"),"Advice history not trimmed to the newest exchanges");
         AdvisorPrompt.Compose(null,false,null,"Q",out system,out prompt);
         Expect(system==AdvisorPrompt.Rules && prompt.Contains("目前沒有對局資料"),"Advice prompt without a board");
+        // The rules ask for a check before answering and for the finished advice alone.
+        Expect(AdvisorPrompt.Rules.Contains("送出回答前先自行逐項核對") && AdvisorPrompt.Rules.Contains("核對的過程不要寫進回答") && AdvisorPrompt.Rules.Contains("不要斷言畫面上選擇的先後"),"Advice rules without the check before answering");
         AdvisorPrompt.Compose(snapA,true,null,"Q",out system,out prompt);
         Expect(prompt.Contains("已經結束") && prompt.Contains("BOARD-A"),"Ended duel not marked");
         // The hub: a question uses the game's latest board, one question at a time, on the route fixed when the duel started;

@@ -58,6 +58,18 @@ static class AdvisorPrompt {
         "- 以繁體中文、純文字回答，不用Markdown符號（例如**、#、表格）。列出具體的下一步或操作順序，每一步用一句話說明它的作用；"+
         "最後提醒要注意的風險（例如對手可能的手坑或蓋牌）。\n"+
         "- 提到卡片時使用資料中的卡名。\n"+
+        // The check before answering (the player's decision, 2026-12-12: by instruction, not by a second request). It
+        // asks for the finished advice alone: a prompt that asks for the checking itself in the reply is what the
+        // refusals doc names as a cause of reasoning_extraction stops.
+        "- 送出回答前先自行逐項核對，確認無誤後只輸出最終建議，核對的過程不要寫進回答："+
+        "⑴每一步用到的卡確實在目前局面的對應位置（手牌、場上、墓地、除外區、牌組或額外牌組），張數足夠；"+
+        "⑵每一步符合該卡效果文字的發動條件、代價、對象與次數限制，召喚所需的素材、等級與召喚權都成立；"+
+        "⑶步驟的先後可行，前一步的結果確實讓下一步成立，沒有用到已經離開原位置的卡；"+
+        "⑷與時間軸一致：依時間軸算出這回合已經用掉的通常召喚與各效果的次數，再依卡片效果文字判斷次數限制是否已經用盡、是否還有可用的通常召喚；"+
+        "⑸沒有把對手未公開的資訊當成已知。"+
+        "發現問題就修正後再回答；仍無法確定的地方，在該步驟照實說明不確定。\n"+
+        "- 卡片效果文字說明的是效果的內容與結果。遊戲畫面上要求選擇的先後順序可能與文字的敘述順序不同，"+
+        "說明操作時以效果的結果為準，不要斷言畫面上選擇的先後。\n"+
         "資料說明：局面與時間軸以英文標示（YOU＝玩家、OPPONENT＝對手、Hand＝手牌、Field＝場上、GY＝墓地、Banished＝除外區、"+
         "Deck＝牌組、Extra Deck＝額外牌組）；卡名格式為「遊戲語言名稱 / 英文名稱」；卡片效果為英文原文。";
     // A model now and then writes its working notes into the reply itself, under a tag such as <thinking_mode> (met

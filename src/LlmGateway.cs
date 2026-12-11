@@ -49,7 +49,21 @@ static class LlmCall {
         try{return work();}finally{token=outer;}
     }
     public static LlmException Stopped(){return new LlmException(CancelledText,false);}
+    // What a route can tell the asker while and after it answers, carried the same way as the switch: the answer's
+    // text so far (a route that streams; "" when what was shown no longer stands) and the tokens the answer took.
+    // A route that reports neither needs no change.
+    [ThreadStatic] static Action<string> onText;
+    [ThreadStatic] static Action<LlmUsage> onUsage;
+    public static T Watch<T>(Action<string> text,Action<LlmUsage> usage,Func<T> work){
+        var outerText=onText;var outerUsage=onUsage;onText=text;onUsage=usage;
+        try{return work();}finally{onText=outerText;onUsage=outerUsage;}
+    }
+    public static void Text(string soFar){var f=onText;if(f!=null)f(soFar);}
+    public static void Usage(LlmUsage usage){var f=onUsage;if(f!=null)f(usage);}
 }
+// Tokens of one answer as the service counted them. Input is everything sent (cached parts included); CacheRead is
+// the part of it read from the service's cache; Output includes the model's thinking.
+sealed class LlmUsage {public long Input,CacheRead,Output;}
 
 sealed class LlmRoute {
     public string Id,Name,Note,DefaultModel; public string[] Models; public bool NeedsKey;
@@ -399,7 +413,7 @@ static class LlmProviders {
             return (system,prompt,timeout)=>LlmChatGpt.Ask(profile,model,system,prompt,timeout,account,apiLevel);
         }
         if(!ValidKey(key))throw new LlmException("尚未儲存可用的API key，請在「LLM建議設定」輸入。",true);
-        if(route=="anthropic")return Scrubbed(key,(system,prompt,timeout)=>AnthropicReply(Post("https://api.anthropic.com/v1/messages",AnthropicHeaders(key,model),AnthropicBody(model,system,prompt,apiLevel),timeout),key));
+        if(route=="anthropic")return Scrubbed(key,(system,prompt,timeout)=>AnthropicReply(Send("POST","https://api.anthropic.com/v1/messages",AnthropicHeaders(key,model),"application/json","text/event-stream",AnthropicBody(model,system,prompt,apiLevel),timeout,ReadAnthropic,true),key));
         if(route=="openai")return Scrubbed(key,(system,prompt,timeout)=>OpenAIReply(Post("https://api.openai.com/v1/responses",
             new Dictionary<string,string>{{"Authorization","Bearer "+key}},OpenAIBody(model,system,prompt,apiLevel),timeout),key));
         if(route=="gemini")return Scrubbed(key,(system,prompt,timeout)=>GeminiReply(Post("https://generativelanguage.googleapis.com/v1beta/interactions",
@@ -467,6 +481,9 @@ static class LlmProviders {
     // with no thinking field. No sampling knobs. The request never carries speed: fast mode is asked for per request by
     // that field, so leaving it out keeps the standard speed (the player's decision, 2026-12-11; docs read that day).
     // Server-side fallback exists for Claude Opus 5 / 5.5, the Fable 5 family and Sonnet 5.5; not for Haiku 5.5.
+    // The reply is streamed (stream: true; streaming page of the API docs, read 2026-12-11): a long answer is not one
+    // silent wait that a network device may cut, and the advice window shows the text as it is written. ReadAnthropic
+    // folds the events back into the shape of an unstreamed reply, which AnthropicReply reads as before.
     static bool AnthropicFallback(string model){
         return model.StartsWith("claude-opus-5",StringComparison.Ordinal) || model.StartsWith("claude-fable-5",StringComparison.Ordinal) || model=="claude-sonnet-5-5";
     }
@@ -483,15 +500,106 @@ static class LlmProviders {
         var body=LlmJson.O("model",model,"max_tokens",MaxOutputTokens,
             "system",new object[]{LlmJson.O("type","text","text",system,"cache_control",LlmJson.O("type","ephemeral"))},
             "messages",new object[]{LlmJson.O("role","user","content",prompt)},
-            "output_config",LlmJson.O("effort",effort));
+            "output_config",LlmJson.O("effort",effort),"stream",true);
         // On a policy decline the API re-runs the request on a fallback model it picks (the "default" form).
         if(AnthropicFallback(model))body["fallbacks"]="default";
         return LlmJson.Write(body);
+    }
+    static long Number(Dictionary<string,object> d,string key){
+        object v=LlmJson.Get(d,key);
+        try{return v==null || v is string?0:Convert.ToInt64(v);}catch(InvalidCastException){return 0;}catch(OverflowException){return 0;}catch(FormatException){return 0;}
+    }
+    // The event stream of one answer, read up to its message_stop (or an error event), as the JSON an unstreamed reply
+    // would be: the text of the text blocks, stop_reason, stop_details and usage. Thinking is not part of the answer.
+    // A reply that is no event stream (an HTTP error's JSON body) is returned as it came. While it reads, the text so
+    // far goes to LlmCall.Text, at most every TextEveryMs. A "fallback" block marks the point where the service moved
+    // the request to another model after a decline: that model carries on from the text already sent, which stays
+    // ("nothing you have already received is invalidated", refusals-and-fallback page of the API docs, read 2026-12-11).
+    public const int TextEveryMs=300;
+    // The reader's own error type: the stream ended before its last event, or held an event that cannot be read.
+    public const string StreamBroken="stream_broken";
+    public static string ReadAnthropic(TextReader reader){
+        var text=new StringBuilder();var data=new StringBuilder();var line=new StringBuilder();var raw=new StringBuilder();
+        var usage=new Dictionary<string,object>();
+        string stop="";object details=null;Dictionary<string,object> error=null;
+        bool events=false,plain=false,done=false,cr=false,shown=false;
+        var since=Stopwatch.StartNew();
+        Action<string> take=one=>{
+            if(plain){raw.Append(one).Append('\n');return;}
+            if(!events){
+                if(one.Trim().Length==0)return;
+                if(one.TrimStart().StartsWith("{",StringComparison.Ordinal)){plain=true;raw.Append(one).Append('\n');return;}
+                events=true;
+            }
+            if(one.StartsWith("data:",StringComparison.Ordinal)){
+                if(data.Length+one.Length>MaxReplyChars)throw TooLong();
+                data.Append(one.Substring(5).TrimStart(' ')).Append('\n');return;
+            }
+            if(one.Length>0 || data.Length==0)return;
+            var e=LlmJson.Parse(data.ToString());data.Clear();
+            string type=LlmJson.Str(e,"type");
+            // An event that cannot be read may have carried text: the answer would be missing a piece, so it ends here.
+            if(type.Length==0){error=LlmJson.O("type",StreamBroken,"message","");done=true;return;}
+            if(type=="message_start"){foreach(var u in LlmJson.Obj(LlmJson.Obj(e,"message"),"usage"))usage[u.Key]=u.Value;}
+            else if(type=="content_block_start" || type=="content_block_delta"){
+                // A text block may open with text of its own; the deltas add to it. A piece that is not text ends
+                // the answer as unreadable: it would be missing from it.
+                var part=LlmJson.Obj(e,type=="content_block_start"?"content_block":"delta");
+                if(LlmJson.Str(part,"type").Length==0){error=LlmJson.O("type",StreamBroken,"message","");done=true;return;}
+                if(LlmJson.Str(part,"type")!=(type=="content_block_start"?"text":"text_delta"))return;
+                object piece=LlmJson.Get(part,"text");
+                if(!(piece is string)){error=LlmJson.O("type",StreamBroken,"message","");done=true;return;}
+                if(((string)piece).Length==0)return;
+                text.Append((string)piece);
+                if(text.Length>MaxReplyChars)throw TooLong();
+                if(!shown || since.ElapsedMilliseconds>=TextEveryMs){shown=true;since.Restart();LlmCall.Text(text.ToString());}
+            }
+            else if(type=="message_delta"){
+                var delta=LlmJson.Obj(e,"delta");
+                if(LlmJson.Str(delta,"stop_reason").Length>0){stop=LlmJson.Str(delta,"stop_reason");details=LlmJson.Get(delta,"stop_details");}
+                foreach(var u in LlmJson.Obj(e,"usage"))if(u.Value!=null)usage[u.Key]=u.Value;
+            }
+            // The end without a reason for it is no end to trust: the text may be short of what was written.
+            else if(type=="message_stop"){if(stop.Length==0)error=LlmJson.O("type",StreamBroken,"message","");done=true;}
+            else if(type=="error"){error=LlmJson.Obj(e,"error");done=true;}
+        };
+        var buffer=new char[8192];int n;long total=0;
+        while(!done && (n=reader.Read(buffer,0,buffer.Length))>0){
+            total+=n;
+            if(plain && total>MaxReplyChars)throw TooLong();
+            for(int i=0;i<n && !done;i++){
+                char c=buffer[i];
+                if(c=='\n' && cr){cr=false;continue;}
+                cr=c=='\r';
+                if(c!='\r' && c!='\n'){line.Append(c);if(line.Length>MaxReplyChars)throw TooLong();continue;}
+                take(line.ToString());line.Clear();
+            }
+        }
+        // What was left without a line end: the whole of a one-line JSON body, or the last line of a cut stream.
+        if(!done && line.Length>0){take(line.ToString());if(!plain && !done)take("");}
+        if(plain)return raw.ToString();
+        if(error!=null)return LlmJson.Write(LlmJson.O("type","error","error",error));
+        if(!done)return LlmJson.Write(LlmJson.O("type","error","error",LlmJson.O("type",StreamBroken,"message","")));
+        return LlmJson.Write(LlmJson.O("content",new object[]{LlmJson.O("type","text","text",text.ToString())},"stop_reason",stop,"stop_details",details,"usage",usage));
     }
     // key (here and in the other two reply parsers): the request's key, for HttpError.
     public static string AnthropicReply(HttpReply r,string key=null){
         var data=LlmJson.Parse(r.Body);
         if(r.Status!=200)throw HttpError("Claude API",r.Status,LlmJson.Str(LlmJson.Obj(data,"error"),"message"),false,key);
+        // An error that arrived inside the stream, after the 200: an overload is what HTTP 529 says elsewhere.
+        if(LlmJson.Str(data,"type")=="error"){
+            var inStream=LlmJson.Obj(data,"error");
+            string kind=LlmJson.Str(inStream,"type");
+            if(kind=="overloaded_error")throw HttpError("Claude API",529,LlmJson.Str(inStream,"message"),false,key);
+            if(kind==StreamBroken)throw new LlmException("Claude API的回覆在完成前中斷，請再問一次。",false);
+            string said=Scrub(LlmJson.Str(inStream,"message"),key);
+            throw new LlmException("Claude API在回覆途中回報錯誤"+(said.Length>0?"："+(said.Length>200?said.Substring(0,200):said):"。"),false);
+        }
+        var used=LlmJson.Obj(data,"usage");
+        if(used.Count>0){
+            long read=Number(used,"cache_read_input_tokens");
+            LlmCall.Usage(new LlmUsage{Input=Number(used,"input_tokens")+read+Number(used,"cache_creation_input_tokens"),CacheRead=read,Output=Number(used,"output_tokens")});
+        }
         string stop=LlmJson.Str(data,"stop_reason");
         // stop_details names the kind of stop; its category can be null. Where the request carried fallbacks, the
         // fallback model has been tried by the time a refusal arrives here.
@@ -599,11 +707,16 @@ static class LlmProviders {
     }
     // One HTTPS call bounded as a whole by timeoutMs; read takes the response text (all of it, or an event stream up to
     // the event that ends it). Any failure to get a status and body is a non-fatal LlmException.
-    public static HttpReply Send(string method,string url,Dictionary<string,string> headers,string contentType,string accept,string body,int timeoutMs,Func<TextReader,string> read){
+    public static HttpReply Send(string method,string url,Dictionary<string,string> headers,string contentType,string accept,string body,int timeoutMs,Func<TextReader,string> read,bool live=false){
         var request=(HttpWebRequest)WebRequest.Create(url);
         request.Method=method;request.Accept=accept;
         request.Timeout=timeoutMs;request.ReadWriteTimeout=timeoutMs;request.ServicePoint.Expect100Continue=false;
-        request.AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate;
+        // live: the text is shown while it arrives, so the stream is asked for uncompressed. The decompressing reader
+        // hands text on only in blocks of a few kilobytes: an answer's text came in bursts seconds apart (seen
+        // 2026-12-11: 2 updates in 2.8 s). Every other call keeps compression, the ChatGPT route's event stream included.
+        request.AutomaticDecompression=live?DecompressionMethods.None:DecompressionMethods.GZip|DecompressionMethods.Deflate;
+        // Said outright: a server may compress a reply to a request that names no encoding at all.
+        if(live)request.Headers["Accept-Encoding"]="identity";
         // A followed redirect would send the request again, with our headers (an API key in x-api-key or x-goog-api-key)
         // and possibly the body, to whatever address it names. Only a bare GET, which carries nothing of ours, follows one;
         // any other call gets the 3xx as its reply.

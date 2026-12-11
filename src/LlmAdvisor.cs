@@ -66,6 +66,11 @@ static class AdvisorPrompt {
     // answer, asked for in Chinese, starts at the first Chinese character when that follows the end of a sentence or
     // of a line (as met), and otherwise at the start of that character's line, so an answer that opens with a number
     // or an English word keeps it. Any other reply is left as it is, and so is one with nothing after the notes.
+    // The text of an answer still being written, as the window may show it: nothing while it opens with a tag (or may
+    // yet turn out to), since Final would take notes out of it once it is whole.
+    public static string Showable(string soFar){
+        return soFar==null || soFar.TrimStart().StartsWith("<",StringComparison.Ordinal)?"":soFar;
+    }
     public static string Final(string answer){
         if(answer==null)return null;
         string t=answer.TrimStart();
@@ -136,6 +141,8 @@ sealed class AdvisorCall {
     // Set on the UI thread the moment the question is given up (cancel, or its conversation closing), before Stop is
     // cancelled on another thread: the asking thread must not start the automatic re-ask in between.
     public volatile bool Dropped;
+    // The tokens of the answer, when the route reports them (the last attempt's, after an automatic re-ask).
+    public volatile LlmUsage Usage;
     public AdvisorCall(AdvisorExchange exchange){Exchange=exchange;}
 }
 
@@ -300,11 +307,26 @@ sealed class AdvisorHub : IAdvisorSink, IDisposable {
         string used=s.Model,unavailable=s.Unavailable;
         var answerer=s.Answerer;
         var call=s.Out=new AdvisorCall(new AdvisorExchange{Question=question,At=DateTime.Now,AfterEnd=s.Ended});
+        string newest=null;int queued=0;
         new Thread(()=>{
             string answer=null,error=null;
             try{
                 if(answerer==null)error=(unavailable??"尚未設定LLM建議。")+"接入方式與模型的變更從下一局開始生效。";
-                else answer=AdvisorPrompt.Final(LlmCall.Run(call.Stop.Token,()=>Answer(s,call,answerer,system,prompt)));
+                // A route that streams shows its text as it is written; the finished answer then takes its place.
+                // Only the newest text waits for the UI thread, in one queued call: a busy window is not sent a
+                // copy of the whole answer for every update it missed.
+                else answer=AdvisorPrompt.Final(LlmCall.Run(call.Stop.Token,()=>LlmCall.Watch(
+                    text=>{
+                        Interlocked.Exchange(ref newest,text);
+                        if(Interlocked.Exchange(ref queued,1)!=0)return;
+                        ui.Post(_=>{
+                            Interlocked.Exchange(ref queued,0);
+                            string now=Interlocked.Exchange(ref newest,null);
+                            if(now!=null && s.Out==call && Alive(s))s.Form.Preview(AdvisorPrompt.Showable(now));
+                        },null);
+                    },
+                    usage=>call.Usage=usage,
+                    ()=>Answer(s,call,answerer,system,prompt))));
             }
             catch(LlmException e){error=e.Message;}
             catch(Exception e){error="LLM建議發生錯誤（"+e.GetType().Name+"）。";}
@@ -333,6 +355,14 @@ sealed class AdvisorHub : IAdvisorSink, IDisposable {
             }
         }
     }
+    // The line under an answer: how long the question took, and the tokens where the route reports them.
+    internal static string Stats(double seconds,LlmUsage u){
+        var plain=System.Globalization.CultureInfo.InvariantCulture;
+        string took="耗時"+Math.Max(0,Math.Round(seconds)).ToString("0",plain)+"秒";
+        if(u==null)return "（"+took+"）";
+        return "（"+took+"；輸入"+u.Input.ToString("N0",plain)+" tokens"+(u.CacheRead>0?"，其中"+u.CacheRead.ToString("N0",plain)+"由快取讀取":"")+
+            "；輸出"+u.Output.ToString("N0",plain)+" tokens，含思考）";
+    }
     internal const string LastAnswerNote="（對局結束時還在等的最後一個回答，不會保留：）";
     internal const int ReaskMinMs=60000;
     internal const string ReaskNote="（模型的安全機制中止了這次回覆，正在自動重問一次…）";
@@ -357,11 +387,11 @@ sealed class AdvisorHub : IAdvisorSink, IDisposable {
             s.LateShown=true;
             if(Alive(s)){
                 s.Form.Note(LastAnswerNote+Environment.NewLine+"你："+x.Question.Trim());
-                s.Form.ShowAnswer(answer,error,used);
+                s.Form.ShowAnswer(answer,error,used,Stats((DateTime.Now-x.At).TotalSeconds,call.Usage));
             }
             return;
         }
-        if(Alive(s))s.Form.ShowAnswer(answer,error,used);
+        if(Alive(s))s.Form.ShowAnswer(answer,error,used,Stats((DateTime.Now-x.At).TotalSeconds,call.Usage));
     }
     // The player gave up waiting: the question is recorded as unanswered and its call is ended, so the next question
     // can go out at once. False when no question is out.
@@ -662,7 +692,7 @@ sealed class AdvisorForm : Form {
     internal const string NewDuelNote="── 新的對局 ──";
     public void NewDuel(){Append(NewDuelNote);ShowState();}
     // The duel's conversation was saved or deleted: the log goes with it, and only the note stays.
-    public void Cleared(string note){log.Clear();Append(note);ShowState();}
+    public void Cleared(string note){previewAt=-1;log.Clear();Append(note);ShowState();}
     public void Note(string text){Append(text);ShowState();}
     public void ShowState(){
         var s=session.Latest;
@@ -693,10 +723,27 @@ sealed class AdvisorForm : Form {
         int h=status.GetPreferredSize(new Size(status.Width,0)).Height+4;
         if(h>4 && status.Height!=h)status.Height=h;
     }
-    public void ShowAnswer(string answer,string error,string used){
-        if(answer!=null)Append((used.Length>0?"建議（"+used+"）：":"建議：")+answer.Trim());
+    public void ShowAnswer(string answer,string error,string used,string stats=null){
+        if(answer!=null)Append((used.Length>0?"建議（"+used+"）：":"建議：")+answer.Trim()+(stats==null?"":Environment.NewLine+stats));
         else if(error!=null)Append("（無法取得建議）"+error);
         ShowState();
+    }
+    // The text of an answer still being written (a route that streams). It stands at the end of the log and is
+    // replaced by each newer one; anything else added to the log, the finished answer first of all, removes it.
+    internal const string PreviewNote="（回答產生中…）";
+    int previewAt=-1;
+    public void Preview(string text){
+        DropPreview();
+        if(text==null || text.Trim().Length==0)return;
+        int at=log.TextLength;
+        Append(PreviewNote+Environment.NewLine+text.Trim());
+        previewAt=at;
+    }
+    void DropPreview(){
+        if(previewAt<0)return;
+        int at=Math.Min(previewAt,log.TextLength);
+        previewAt=-1;
+        log.Select(at,log.TextLength-at);log.SelectedText="";
     }
     void Send(string question){
         if(question==null || question.Trim().Length==0 || !hub.Ask(session,question))return;
@@ -705,6 +752,7 @@ sealed class AdvisorForm : Form {
         ShowState();
     }
     void Append(string text){
+        DropPreview();
         if(log.TextLength>0)log.AppendText(Environment.NewLine+Environment.NewLine);
         log.AppendText(text.Replace("\r\n","\n").Replace("\n",Environment.NewLine));
     }

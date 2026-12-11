@@ -230,6 +230,8 @@ static class Checks {
         // An older launcher that updated on its very first start left its folder, but nobody has played here yet.
         Expect(!WhatsNew.RanBefore(profile,new Version("1.0.9")),"A first start that updated at once counted as earlier use");
         File.WriteAllText(Path.Combine(profile,"game-dir"),"x");
+        // With the game folder saved, only a folder of an older version counts: here are 1.0.8 and 1.0.9 alone.
+        Expect(!WhatsNew.RanBefore(profile,new Version("1.0.8")),"A folder of the same or a newer version counted as an earlier version");
         WhatsNew.Mark(profile,new Version("1.0.9"));
         Expect(WhatsNew.RanBefore(profile,new Version("1.0.9")) && WhatsNew.Seen(profile)==new Version("1.0.9"),"Update notes state not kept");
         // The launcher carries the notes, with a section for the version it is built as.
@@ -501,6 +503,82 @@ static class Checks {
         Func<int,string,LlmProviders.HttpReply> reply=(status,body)=>new LlmProviders.HttpReply{Status=status,Body=body};
         Expect(LlmProviders.AnthropicReply(reply(200,"{\"content\":[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"text\",\"text\":\"{\\\"choice\\\": 1}\"}],\"stop_reason\":\"end_turn\"}"))=="{\"choice\": 1}","Claude reply text");
         Expect(Throws(()=>LlmProviders.AnthropicReply(reply(200,"{\"content\":[],\"stop_reason\":\"refusal\"}")),false,"安全機制中止"),"Claude refusal");
+        // The sseAnswer reply: text blocks only, usage from both ends of the stream, the text so far reported while it
+        // is read, and what a first model wrote dropped at a fallback block.
+        Func<string,string> sseRead=events=>LlmProviders.ReadAnthropic(new StringReader(events));
+        string sseHello="event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[],\"usage\":{\"input_tokens\":25,\"cache_read_input_tokens\":9000,\"cache_creation_input_tokens\":0,\"output_tokens\":1}}}\n\n"+
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n"+
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"SECRET\"}}\n\n"+
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n"+
+            "event: content_block_delta\r\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\r\n\r\n"+
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"!\"}}\n\n"+
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":15}}\n\n"+
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\nevent: later\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"AFTER\"}}\n\n";
+        var sseSeen=new List<string>();LlmUsage sseCounted=null;
+        string sseAnswer=LlmCall.Watch(sseSeen.Add,u=>sseCounted=u,()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello))));
+        Expect(sseAnswer=="Hello!" && sseSeen.Count>0 && sseSeen[0]=="Hello" && !sseSeen.Any(x=>x.Contains("SECRET")) &&
+               sseCounted!=null && sseCounted.Input==9025 && sseCounted.CacheRead==9000 && sseCounted.Output==15,"Claude sseAnswer reply: "+sseAnswer+" "+sseSeen.Count);
+        Expect(LlmJson.Parse(LlmProviders.AnthropicBody("claude-opus-5-5","R","S"))["stream"].Equals(true),"Claude request not sseAnswer");
+        string sseMoved=sseHello.Replace("event: ping\ndata: {\"type\":\"ping\"}\n\n","").Replace("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"!\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"fallback\"}}\n\n"+
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":3,\"delta\":{\"type\":\"text_delta\",\"text\":\"Second\"}}\n\n");
+        sseSeen.Clear();
+        Expect(LlmCall.Watch(sseSeen.Add,u=>{},()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseMoved))))=="HelloSecond" && !sseSeen.Contains(""),"Claude fallback lost the text before it");
+        // A text block that opens with text keeps it; a text piece that is not text ends the answer.
+        Expect(LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Replace("\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}","\"content_block\":{\"type\":\"text\",\"text\":\"Oh. \"}"))))=="Oh. Hello!" &&
+               Throws(()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Replace("\"text\":\"!\"","\"text\":null")))),false,"中斷"),"Claude text block start or a text piece that is not text");
+        // An error event inside the stream, a stream that ends early, a refusal at the end, and an HTTP error's plain body.
+        Expect(Throws(()=>LlmProviders.AnthropicReply(reply(200,sseRead("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"))),false,"529") &&
+               Throws(()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Substring(0,sseHello.IndexOf("event: message_delta",StringComparison.Ordinal))))),false,"中斷"),"Claude stream error or cut accepted");
+        var sseStopped=Thrown(()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Replace("\"stop_reason\":\"end_turn\"","\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\"}")))));
+        Expect(sseStopped!=null && sseStopped.Refused,"Claude refusal at the end of a stream");
+        Expect(Throws(()=>LlmProviders.AnthropicReply(reply(401,sseRead("{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}"))),true,"invalid x-api-key") &&
+               Throws(()=>LlmProviders.AnthropicReply(reply(401,sseRead("{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}\n"))),true,"401"),"Claude bad key through the stream reader");
+        // A stream that opens with other fields is still a stream; an event that cannot be read ends the answer (it
+        // is not skipped), a cut or broken stream is no HTTP status, and one event's data lines are bounded together.
+        Expect(LlmProviders.AnthropicReply(reply(200,sseRead("retry: 3000\nid: 1\n\n"+sseHello)))=="Hello!","Claude stream that opens with id or retry");
+        var sseBroken=Thrown(()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Replace("\"text\":\"!\"}}","\"text\":\"!\"")))));
+        var sseCut=Thrown(()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Substring(0,sseHello.IndexOf("event: message_delta",StringComparison.Ordinal))))));
+        Expect(sseBroken!=null && sseBroken.Message.Contains("中斷") && sseCut!=null && !sseCut.Message.Contains("HTTP") && !sseBroken.Message.Contains("HTTP"),"Claude broken event accepted or shown as an HTTP status");
+        // An end without a stop reason, and a piece without a type, end the answer as unreadable too.
+        Expect(Throws(()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Replace("\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null}","\"delta\":{}")))),false,"中斷") &&
+               Throws(()=>LlmProviders.AnthropicReply(reply(200,sseRead(sseHello.Replace("{\"type\":\"text_delta\",\"text\":\"!\"}","{\"text\":\"!\"}")))),false,"中斷"),"Claude stream without a stop reason or with an untyped piece accepted");
+        var sseFlood=new StringBuilder("event: content_block_delta\n");
+        string sseDataLine="data: "+new string('x',1<<20)+"\n";
+        for(int i=0;i<6;i++)sseFlood.Append(sseDataLine);
+        Expect(Throws(()=>sseRead(sseFlood.ToString()),false,"大小上限"),"Claude event without an end kept growing");
+        Expect(AdvisorPrompt.Showable("<thinking_mode>notes")=="" && AdvisorPrompt.Showable(" <")=="" && AdvisorPrompt.Showable("1000 LP即可")=="1000 LP即可" && AdvisorPrompt.Showable(null)=="","Advice preview of a reply that opens with a tag");
+        // Over a real connection the text is reported while the stream is still being sent: a local server writes four
+        // text events 400 ms apart, and the first report must come well before the last event is written.
+        var sseServer=new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback,0);sseServer.Start();
+        try{
+            int ssePort=((System.Net.IPEndPoint)sseServer.LocalEndpoint).Port;
+            var sseClock=System.Diagnostics.Stopwatch.StartNew();long sseLastSent=0;bool sseCompressionAsked=false;
+            var sseServing=System.Threading.Tasks.Task.Run(()=>{
+                using(var c=sseServer.AcceptTcpClient())using(var net=c.GetStream()){
+                    var head=new StringBuilder();int b,ends=0;
+                    while(ends<4 && (b=net.ReadByte())>=0){head.Append((char)b);ends=(b=='\r' || b=='\n')?ends+1:0;}
+                    int length=int.Parse(System.Text.RegularExpressions.Regex.Match(head.ToString(),@"(?i)content-length:\s*(\d+)").Groups[1].Value);
+                    sseCompressionAsked=!System.Text.RegularExpressions.Regex.IsMatch(head.ToString(),@"(?im)^accept-encoding:\s*identity\s*$");
+                    for(int got=0;got<length;){int n=net.Read(new byte[4096],0,Math.Min(4096,length-got));if(n<=0)break;got+=n;}
+                    Action<string> write=s=>{var bytes=Encoding.UTF8.GetBytes(s);net.Write(bytes,0,bytes.Length);net.Flush();};
+                    write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                    for(int i=1;i<=4;i++){
+                        write("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"P"+i+" \"}}\n\n");
+                        sseLastSent=sseClock.ElapsedMilliseconds;
+                        if(i<4)Thread.Sleep(400);
+                    }
+                    write("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+                }
+            });
+            var sseTimes=new List<long>();
+            string sseLive=LlmCall.Watch(s=>sseTimes.Add(sseClock.ElapsedMilliseconds),u=>{},()=>LlmProviders.AnthropicReply(
+                LlmProviders.Send("POST","http://127.0.0.1:"+ssePort+"/",null,"application/json","text/event-stream","{}",10000,LlmProviders.ReadAnthropic,true)));
+            sseServing.Wait(5000);
+            Expect(sseLive=="P1 P2 P3 P4 " && sseTimes.Count>=2 && sseTimes[0]+600<sseLastSent && !sseCompressionAsked,
+                "Claude stream not shown while it is written: "+sseLive+" updates "+sseTimes.Count+" first "+(sseTimes.Count>0?sseTimes[0]:-1)+" last sent "+sseLastSent);
+        }finally{sseServer.Stop();}
+        Expect(AdvisorHub.Stats(121.6,null)=="（耗時122秒）" && AdvisorHub.Stats(7,new LlmUsage{Input=9025,CacheRead=9000,Output=12345})=="（耗時7秒；輸入9,025 tokens，其中9,000由快取讀取；輸出12,345 tokens，含思考）","Advice stats line: "+AdvisorHub.Stats(7,new LlmUsage{Input=9025,CacheRead=9000,Output=12345}));
         Expect(Throws(()=>LlmProviders.AnthropicReply(reply(401,"{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}")),true,"401"),"Claude bad key not fatal");
         Expect(Throws(()=>LlmProviders.AnthropicReply(reply(529,"{}")),false,"529"),"Claude overload treated as fatal");
         string echoed=null;
@@ -870,6 +948,15 @@ static class Checks {
                     dialog.ShowDialog();
                 }
                 Expect(during && form.Clickable,"Advice panel disabled by a dialog of the launcher");
+                // An answer still being written stands at the end of the log until anything else is added.
+                var shownLog=(System.Windows.Forms.TextBox)typeof(AdvisorForm).GetField("log",BindingFlags.NonPublic|BindingFlags.Instance).GetValue(form);
+                string before=shownLog.Text;
+                form.Preview("PART-1");form.Preview("PART-1 PART-2");
+                bool previewed=shownLog.Text.EndsWith("PART-1 PART-2") && shownLog.Text.Contains(AdvisorForm.PreviewNote) && shownLog.Text.IndexOf("PART-1",StringComparison.Ordinal)==shownLog.Text.LastIndexOf("PART-1",StringComparison.Ordinal);
+                form.Preview("");
+                bool gone=shownLog.Text==before;
+                form.Preview("PART-3");form.ShowAnswer("DONE-K",null,"R-K",AdvisorHub.Stats(3,null));
+                Expect(previewed && gone && !shownLog.Text.Contains("PART-3") && !shownLog.Text.Contains(AdvisorForm.PreviewNote) && shownLog.Text.EndsWith("DONE-K"+Environment.NewLine+"（耗時3秒）"),"Advice preview left in the log");
                 form.Hide();
             }
         }

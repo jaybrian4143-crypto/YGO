@@ -463,15 +463,17 @@ static class LlmChatGpt {
         if(LlmCall.Cancelled)throw LlmCall.Stopped();
         int left=timeoutMs-(int)clock.ElapsedMilliseconds;
         if(left<500)throw new LlmException("等待模型回覆逾時。",false);
-        try{return Reply(LlmProviders.Send("POST",ResponsesUrl,Bearer(token),"application/json","text/event-stream",Body(model,system,prompt,effort),left,ReadEvents),token);}
+        try{return Reply(LlmProviders.Send("POST",ResponsesUrl,Bearer(token),"application/json","text/event-stream",Body(model,system,prompt,effort),left,ReadEvents,true),token);}
         catch(LlmException e){throw Scrub(e,token);}
     }
     static Dictionary<string,string> Bearer(string token){return new Dictionary<string,string>{{"Authorization","Bearer "+token}};}
     // Collects the event stream line by line up to the end of its first terminal event, so an answer never waits for
     // the server to close the connection. Lines end at CR, LF or CRLF; the stream, a line that never ends included,
     // stops at the reply size limit.
+    // The answer's text is reported as its deltas arrive (LiveText), for the advice window to show meanwhile.
     public static string ReadEvents(TextReader reader){
-        var text=new StringBuilder();var data=new StringBuilder();var line=new StringBuilder();
+        var text=new StringBuilder();var data=new StringBuilder();var line=new StringBuilder();var live=new LiveText();
+        int[] eventAt={0};var pieces=new StringBuilder();
         var buffer=new char[8192];bool cr=false;int n;
         while((n=reader.Read(buffer,0,buffer.Length))>0){
             for(int i=0;i<n;i++){
@@ -479,21 +481,62 @@ static class LlmChatGpt {
                 if(c=='\n' && cr){cr=false;continue;}
                 cr=c=='\r';
                 if(c!='\r' && c!='\n'){line.Append(c);continue;}
-                if(EventLine(line.ToString(),text,data))return text.ToString();
+                if(EventLine(line.ToString(),text,data,live,eventAt,pieces))return text.ToString();
                 line.Clear();
             }
             if(text.Length+line.Length>LlmProviders.MaxReplyChars)throw LlmProviders.TooLong();
         }
-        if(line.Length>0)EventLine(line.ToString(),text,data);
+        if(line.Length>0 && EventLine(line.ToString(),text,data,live,eventAt,pieces))return text.ToString();
+        // A last event whose closing empty line never came is still that event.
+        if(EventLine("",text,data,live,eventAt,pieces))return text.ToString();
+        // No event stream at all (an HTTP error's JSON body, or a whole response object): as it came.
+        string whole=text.ToString();
+        if(whole.TrimStart().StartsWith("{",StringComparison.Ordinal))return whole;
+        // The stream ended without its last event: the text that came is handed on for the reply parser to refuse.
+        text.Length=eventAt[0];
+        if(pieces.Length>0)text.Append("data: ").Append(LlmJson.Write(LlmJson.O("type","response.output_text.delta","delta",pieces.ToString()))).Append("\n\n");
         return text.ToString();
     }
     // Takes one line of the stream; true once a terminal event has ended.
-    static bool EventLine(string line,StringBuilder text,StringBuilder data){
+    // Of the events before the last one only the text is kept, in pieces: what is returned is one text delta event
+    // holding all of it, then the event that ended the stream. The size limit then counts the answer and not the
+    // wrapping of every event, which is many times the text in a long stream. An event that cannot be read, or a text
+    // delta without text, ends the stream as broken: the answer would be short of that piece.
+    // eventAt[0]: where the event being read starts in text.
+    static bool EventLine(string line,StringBuilder text,StringBuilder data,LiveText live,int[] eventAt,StringBuilder pieces){
         text.Append(line).Append('\n');
         if(line.StartsWith("data:",StringComparison.Ordinal)){data.Append(line.Substring(5).TrimStart(' ')).Append('\n');return false;}
-        if(line.Length>0 || data.Length==0)return false;
-        if(Terminal(LlmJson.Str(LlmJson.Parse(data.ToString()),"type")))return true;
-        data.Clear();return false;
+        if(line.Length>0)return false;
+        if(data.Length==0){eventAt[0]=text.Length;return false;}
+        string json=data.ToString();data.Clear();
+        if(json.Trim()=="[DONE]"){text.Length=eventAt[0];return false;}
+        var ev=LlmJson.Parse(json);string type=LlmJson.Str(ev,"type");
+        object piece=LlmJson.Get(ev,"delta");
+        bool broken=ev.Count==0 || type.Length==0 || (type=="response.output_text.delta" && !(piece is string));
+        if(Terminal(type) || broken){
+            string last=broken?"data: "+LlmJson.Write(LlmJson.O("type","error","error",LlmJson.O("code",LlmProviders.StreamBroken,"message","")))+"\n\n":text.ToString(eventAt[0],text.Length-eventAt[0]);
+            text.Length=eventAt[0];
+            if(pieces.Length>0)text.Append("data: ").Append(LlmJson.Write(LlmJson.O("type","response.output_text.delta","delta",pieces.ToString()))).Append("\n\n");
+            text.Append(last);
+            return true;
+        }
+        text.Length=eventAt[0];
+        if(type=="response.output_text.delta"){
+            if(pieces.Length+((string)piece).Length>LlmProviders.MaxReplyChars)throw LlmProviders.TooLong();
+            pieces.Append((string)piece);live.Add((string)piece);
+        }
+        return false;
+    }
+    // The events of a collected stream, in order.
+    public static IEnumerable<Dictionary<string,object>> Events(string body){
+        var data=new StringBuilder();
+        foreach(var raw in ((body??"")+"\n\n").Split('\n')){
+            string line=raw.TrimEnd('\r');
+            if(line.StartsWith("data:",StringComparison.Ordinal)){data.Append(line.Substring(5).TrimStart(' ')).Append('\n');continue;}
+            if(line.Length>0 || data.Length==0)continue;
+            var ev=LlmJson.Parse(data.ToString());data.Clear();
+            yield return ev;
+        }
     }
     static bool Terminal(string type){return type=="response.completed" || type=="response.failed" || type=="response.incomplete" || type=="error";}
     // Success only on response.completed; usage limits can arrive as response.failed after the stream has begun.
@@ -510,6 +553,7 @@ static class LlmChatGpt {
             switch(LlmJson.Str(ev,"type")){
                 case "response.output_text.delta":deltas.Append(LlmJson.Str(ev,"delta"));break;
                 case "response.completed":{
+                    LlmProviders.ReportOpenAIUsage(response);
                     string text=LlmProviders.OutputText(response);
                     if(text.Length==0)text=deltas.ToString();
                     if(text.Length==0){
@@ -532,6 +576,7 @@ static class LlmChatGpt {
                 }
                 case "error":{
                     var e=LlmJson.Get(ev,"error") is Dictionary<string,object>?LlmJson.Obj(ev,"error"):ev;
+                    if(LlmJson.Str(e,"code")==LlmProviders.StreamBroken)throw new LlmException("ChatGPT的回覆在完成前中斷。",false);
                     throw Classify(0,LlmJson.Str(e,"code"),LlmJson.Str(e,"param"),LlmJson.Str(e,"message"),token);
                 }
             }

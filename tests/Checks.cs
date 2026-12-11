@@ -668,6 +668,104 @@ static class Checks {
             "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"system_message\",\"state\":\"DONE\"}}\n"+
             "{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"state\":\"DONE\",\"text_delta\":\"x\"}}\n";
         const string agyDone="{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"{\\\"choice\\\": 2}\",\"num_turns\":3}}\n";
+        // The other routes show their answer while it is written too, and report what it took, where they say.
+        var lvSeen=new List<string>();LlmUsage lvUsed=null;
+        Func<Func<string>,string> lvWatch=work=>{lvSeen.Clear();lvUsed=null;return LlmCall.Watch(lvSeen.Add,u=>lvUsed=u,work);};
+        // OpenAI Responses API, and the ChatGPT plan route that reads the same events.
+        string lvOpenAI="event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n"+
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"He\"}\n\n"+
+            "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"llo\"}\n\n";
+        string lvOpenAIDone="event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello\"}]}],"+
+            "\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":20}}}\n\n";
+        string lvAnswer=lvWatch(()=>LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI+lvOpenAIDone)))));
+        Expect(lvAnswer=="Hello" && lvSeen.Count>0 && lvSeen[0]=="He" && lvUsed!=null && lvUsed.Input==100 && lvUsed.CacheRead==80 && lvUsed.Output==20 &&
+               LlmJson.Parse(LlmProviders.OpenAIBody("gpt-x","R","S"))["stream"].Equals(true),"OpenAI streamed reply: "+lvAnswer+" "+lvSeen.Count);
+        Expect(Throws(()=>LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI)))),false,"中斷") &&
+               Throws(()=>LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI+"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"boom\"}}}\n\n")))),false,"boom") &&
+               Throws(()=>LlmProviders.OpenAIStreamReply(reply(401,LlmChatGpt.ReadEvents(new StringReader("{\"error\":{\"message\":\"bad key\",\"code\":\"invalid_api_key\"}}")))),true,"401"),"OpenAI stream cut, failed or refused at the door");
+        lvAnswer=lvWatch(()=>LlmChatGpt.Reply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI+lvOpenAIDone)))));
+        Expect(lvAnswer=="Hello" && lvSeen.Count>0 && lvUsed!=null && lvUsed.Output==20,"ChatGPT streamed reply shown and counted: "+lvAnswer);
+        // Gemini Interactions API: only the model_output step is the answer; thoughts are not.
+        string lvGemini="event: interaction.created\ndata: {\"interaction\":{\"id\":\"v1_x\",\"status\":\"in_progress\"},\"event_type\":\"interaction.created\"}\n\n"+
+            "event: step.start\ndata: {\"index\":0,\"step\":{\"type\":\"thought\"},\"event_type\":\"step.start\"}\n\n"+
+            "event: step.delta\ndata: {\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"NOTES\"}},\"event_type\":\"step.delta\"}\n\n"+
+            "event: step.stop\ndata: {\"index\":0,\"event_type\":\"step.stop\"}\n\n"+
+            "event: step.start\ndata: {\"index\":1,\"step\":{\"type\":\"model_output\"},\"event_type\":\"step.start\"}\n\n"+
+            "event: step.delta\ndata: {\"index\":1,\"delta\":{\"text\":\"1, 2, \",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n"+
+            "event: step.delta\ndata: {\"index\":1,\"delta\":{\"text\":\"3\",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n";
+        string lvGeminiDone="event: interaction.completed\ndata: {\"interaction\":{\"status\":\"completed\",\"usage\":{\"total_input_tokens\":50,\"total_cached_tokens\":10,\"total_output_tokens\":7,\"total_thought_tokens\":3}},\"event_type\":\"interaction.completed\"}\n\n";
+        lvAnswer=lvWatch(()=>LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini+lvGeminiDone)))));
+        Expect(lvAnswer=="1, 2, 3" && lvSeen.Count>0 && lvSeen[0]=="1, 2, " && !lvSeen.Any(x=>x.Contains("NOTES")) && lvUsed!=null && lvUsed.Input==50 && lvUsed.CacheRead==10 && lvUsed.Output==10 &&
+               LlmJson.Parse(LlmProviders.GeminiBody("gemini-x","R","S"))["stream"].Equals(true),"Gemini streamed reply: "+lvAnswer+" "+lvSeen.Count);
+        var lvCut=Thrown(()=>LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini)))));
+        Expect(lvCut!=null && lvCut.Message.Contains("中斷") && !lvCut.Message.Contains("HTTP") &&
+               Throws(()=>LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini+"event: error\ndata: {\"error\":{\"code\":\"safety\",\"message\":\"blocked\"},\"event_type\":\"error\"}\n\n")))),false,"安全") &&
+               Throws(()=>LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini.Replace("\"text\":\"3\"","\"text\":3")+lvGeminiDone)))),false,"中斷") &&
+               Throws(()=>LlmProviders.GeminiReply(reply(400,LlmProviders.ReadGemini(new StringReader("{\"error\":{\"code\":\"invalid_request\",\"message\":\"bad\"}}")))),true,"400"),"Gemini stream cut, blocked, broken or refused at the door");
+        // Claude Code: the partial lines are shown, a new message starts the text over, and the result's usage is reported.
+        Func<string[],string> lvPartial=lines=>{lvWatch(()=>{var shown=new LlmClaudeCode.PartialText();foreach(var one in lines)LlmClaudeCode.Partial(one,shown);return "";});return string.Join("|",lvSeen.ToArray());};
+        Func<string,string> lvDelta=piece=>"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\""+piece+"\"}}}";
+        string lvInit=init.Trim(),lvStart="{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}";
+        Expect(lvPartial(new[]{lvDelta("EARLY"),lvInit,lvDelta("OLD"),lvStart,
+                   "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"NOTES\"}}}",lvDelta("NEW")})=="OLD||NEW","Claude Code partial text: "+string.Join("|",lvSeen.ToArray()));
+        // Nothing is shown of a run that offers tools, and nothing more once a tool use or a turn of the player's appears.
+        Expect(lvPartial(new[]{lvInit.Replace("\"tools\":[]","\"tools\":[\"Bash\"]"),lvDelta("X")})=="" &&
+               lvPartial(new[]{lvInit,lvDelta("A"),"{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\"}}}",lvDelta("B")})=="A|" &&
+               lvPartial(new[]{lvInit,lvDelta("A"),"{\"type\":\"user\",\"message\":{}}",lvDelta("B")})=="A|" &&
+               lvPartial(new[]{lvInit,"{\"type\":\"user\",\"isSynthetic\":true,\"refusal_retry\":true}",lvDelta("R")})=="R" &&
+               lvPartial(new[]{lvInit,"{\"type\":\"user\",\"isSynthetic\":true,\"refusal_retry\":true}",lvDelta("R"),"{\"type\":\"user\",\"isSynthetic\":true,\"refusal_retry\":true}",lvDelta("S")})=="R|","Claude Code partial text shown past its anti-cheat conditions: "+string.Join("|",lvSeen.ToArray()));
+        // A long stream of small events stays under the size limit: only its text is kept. And a Gemini text piece of a
+        // step that is not the answer now, or of one that never started, is not part of the answer.
+        var lvLong=new StringBuilder();
+        for(int i=0;i<3000;i++)lvLong.Append("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\""+new string('i',1500)+"\",\"delta\":\"a\"}\n\n");
+        string lvKept=LlmChatGpt.ReadEvents(new StringReader(lvLong+lvOpenAIDone));
+        Expect(lvKept.Length<400000 && LlmProviders.OpenAIStreamReply(reply(200,lvKept))=="Hello" && LlmChatGpt.Events(lvKept).Count(e=>LlmJson.Str(e,"type")=="response.output_text.delta")==1 && LlmJson.Str(LlmChatGpt.Events(lvKept).First(),"delta").Length==3000,"OpenAI stream kept the wrapping of every event: "+lvKept.Length);
+        // An event that cannot be read between two good pieces ends the answer; it is not skipped. So does a cut stream.
+        string lvNoText=lvOpenAIDone.Replace("{\"type\":\"output_text\",\"text\":\"Hello\"}","");
+        Expect(LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI+lvNoText))))=="Hello" &&
+               Throws(()=>LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI.Replace("\"delta\":\"He\"}","\"delta\":\"He\"")+lvNoText)))),false,"中斷") &&
+               Throws(()=>LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI.Replace("\"delta\":\"llo\"","\"delta\":7")+lvNoText)))),false,"中斷") &&
+               Throws(()=>LlmChatGpt.Reply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI.Replace("\"delta\":\"llo\"","\"delta\":7")+lvNoText)))),false,"中斷"),"OpenAI or ChatGPT stream with a broken piece answered");
+        // A plain JSON body passes the stream reader whole: the quota error keeps its code, and a whole response object
+        // is still an answer. An event without a type, and a Gemini step event without an index, end the answer.
+        Expect(Throws(()=>LlmProviders.OpenAIStreamReply(reply(429,LlmChatGpt.ReadEvents(new StringReader("{\"error\":{\"message\":\"You exceeded your current quota\",\"code\":\"insufficient_quota\"}}")))),true,"額度") &&
+               LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader("{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Whole\"}]}]}"))))=="Whole" &&
+               LlmChatGpt.Error(403,LlmChatGpt.ReadEvents(new StringReader("{\"detail\":\"not allowed here\"}"))).Message.Contains("not allowed here"),"Plain JSON body lost in the stream reader");
+        Expect(Throws(()=>LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader(lvOpenAI.Replace("{\"type\":\"response.output_text.delta\",\"delta\":\"llo\"}","{\"delta\":\"llo\"}")+lvNoText)))),false,"中斷") &&
+               Throws(()=>LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini.Replace("\"index\":1,","")+lvGeminiDone)))),false,"中斷"),"Event without a type or step without an index answered");
+        // The last event without its closing empty line still ends the stream.
+        Expect(LlmProviders.OpenAIStreamReply(reply(200,LlmChatGpt.ReadEvents(new StringReader((lvOpenAI+lvOpenAIDone).TrimEnd('\n')))))=="Hello" &&
+               LlmChatGpt.Reply(reply(200,LlmChatGpt.ReadEvents(new StringReader((lvOpenAI+lvNoText).TrimEnd('\n')))))=="Hello","Stream whose last event has no closing line");
+        // An Antigravity run that is refused at a tool step takes back the text it showed.
+        lvWatch(()=>{
+            var lvRun=new AgyRun{Markers=()=>"invocation\r\n"};
+            lvRun.Feed(agyInit.Trim());lvRun.Feed("{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"state\":\"ACTIVE\",\"text_delta\":\"x\"}}");
+            lvRun.Feed("{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"tool_name\":\"y\"}}");
+            return "";
+        });
+        Expect(string.Join("|",lvSeen.ToArray())=="x|","Antigravity text left after a tool step: "+string.Join("|",lvSeen.ToArray()));
+        Expect(LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini+"event: step.delta\ndata: {\"index\":0,\"delta\":{\"text\":\"LATE\",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n"+lvGeminiDone))))=="1, 2, 3" &&
+               Throws(()=>LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini+"event: step.delta\ndata: {\"index\":9,\"delta\":{\"text\":\"X\",\"type\":\"text\"},\"event_type\":\"step.delta\"}\n\n"+lvGeminiDone)))),false,"中斷"),"Gemini text of another step taken into the answer");
+        lvAnswer=lvWatch(()=>LlmClaudeCode.Reply(init+"{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}\n{\"type\":\"result\",\"is_error\":false,\"num_turns\":1,\"result\":\"DONE\","+
+            "\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":10,\"cache_read_input_tokens\":900,\"output_tokens\":44}}\n",""));
+        Expect(lvAnswer=="DONE" && lvUsed!=null && lvUsed.Input==915 && lvUsed.CacheRead==900 && lvUsed.Output==44 &&
+               LlmClaudeCode.Arguments("m","f").Contains("--include-partial-messages"),"Claude Code usage or partial switch");
+        // Antigravity: the text of the agent's response steps.
+        lvAnswer=lvWatch(()=>LlmAntigravity.Reply(agyInit+agyText+agyDone,"invocation\r\n",""));
+        Expect(lvSeen.Count>0 && lvSeen[0]=="x" && lvUsed==null,"Antigravity partial text: "+lvSeen.Count);
+        // Nothing is shown of a run whose hook did not run, ran twice or met a tool.
+        Func<string,int> lvAgy=marks=>{lvWatch(()=>{try{LlmAntigravity.Reply(agyInit+agyText+agyDone,marks,"");}catch(LlmException){}return "";});return lvSeen.Count;};
+        Expect(lvAgy("")==0 && lvAgy("invocation\r\ninvocation\r\n")==0 && lvAgy("invocation\r\ntool\r\n")==0 && lvAgy("invocation\r\n")>0,"Antigravity partial text shown without its hook check");
+        // A marker written after the first piece was shown takes the text back and shows no more.
+        lvWatch(()=>{
+            string lvMarks="invocation\r\n";var lvRun=new AgyRun{Markers=()=>lvMarks};
+            string lvPiece="{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"agent_response\",\"state\":\"ACTIVE\",\"text_delta\":\"x\"}}";
+            lvRun.Feed(agyInit.Trim());lvRun.Feed(lvPiece);lvMarks+="tool\r\n";lvRun.Feed(lvPiece);lvMarks="invocation\r\n";lvRun.Feed(lvPiece);
+            return "";
+        });
+        Expect(string.Join("|",lvSeen.ToArray())=="x|","Antigravity partial text went on after a later marker: "+string.Join("|",lvSeen.ToArray()));
+        // A Gemini model_output step that opens with text keeps it.
+        Expect(lvWatch(()=>LlmProviders.GeminiReply(reply(200,LlmProviders.ReadGemini(new StringReader(lvGemini.Replace("\"step\":{\"type\":\"model_output\"}","\"step\":{\"type\":\"model_output\",\"content\":[{\"type\":\"text\",\"text\":\"0, \"}]}")+lvGeminiDone)))))=="0, 1, 2, 3","Gemini step that opens with text");
         Expect(LlmAntigravity.Reply(agyInit+agyText+agyDone,"invocation\r\n","")=="{\"choice\": 2}","Antigravity reply");
         Expect(Throws(()=>LlmAntigravity.Reply(agyInit+agyText+"{\"event\":\"step_update\",\"step_update\":{\"step_type\":\"tool\",\"state\":\"ERROR\",\"tool_name\":\"search_web\"}}\n"+agyText+agyDone,
                "invocation\r\ntool\r\ninvocation\r\n",""),false,"工具") &&

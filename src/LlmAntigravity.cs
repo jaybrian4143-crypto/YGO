@@ -125,7 +125,7 @@ static class LlmAntigravity {
     }
     static string Run(string exe,string model,string message,int timeoutMs,string root){
         string line=CommandLine(exe,model,root);  // checks the model and the paths before anything is written
-        var run=new AgyRun();
+        var run=new AgyRun{Markers=()=>Markers(root)};
         Process p=null;Task reader=null;
         try{
             try{Remove(root,true);Prepare(root);WriteMessage(root,message);}
@@ -169,7 +169,14 @@ static class LlmAntigravity {
     public static string Message(string text){return LlmJson.Write(LlmJson.O("event","user","message",LlmJson.O("content",text)));}
     public static void WriteMessage(string root,string text){File.WriteAllText(MessagePath(root),Message(text)+"\n",new UTF8Encoding(false));}
     static string Markers(string root){
-        try{string path=MarkerPath(root);return File.Exists(path)?File.ReadAllText(path,Encoding.ASCII):"";}
+        // Opened so that the hook can append meanwhile: read while the answer is shown, a marker that could not be
+        // written because this read held the file would be a model call nobody counted.
+        try{
+            string path=MarkerPath(root);
+            if(!File.Exists(path))return "";
+            using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
+            using(var reader=new StreamReader(file,Encoding.ASCII))return reader.ReadToEnd();
+        }
         catch(IOException){return "";}catch(UnauthorizedAccessException){return "";}
     }
     // Deletes the run's saved conversation. Only ever with one id from this run: "conversations clean" without an id
@@ -194,7 +201,7 @@ static class LlmAntigravity {
     }
     // Pure check of one finished run (covered by tests/Checks.cs): the stream as printed and the hook marker file.
     public static string Reply(string stdout,string markers,string stderr){
-        var run=new AgyRun();
+        var run=new AgyRun{Markers=()=>markers};
         foreach(var line in stdout.Split('\n')){run.Feed(line);if(run.Stopped)break;}
         return run.Finish(markers,stderr);
     }
@@ -227,9 +234,28 @@ sealed class AgyRun {
     static readonly string[] TextSteps={"user_input","system_message","agent_response","checkpoint"};
     public volatile string ConversationId;
     volatile LlmException stop;
+    // The answer while it is written: the text_delta of the agent's response steps (made on the asking thread). Shown
+    // only once the hook's markers, read through Markers, hold exactly one invocation and nothing else, the condition
+    // Finish sets for the finished run; a run without Markers shows nothing.
+    readonly LiveText live=new LiveText();
     bool started,finished;string status="",response="",error="";
+    public Func<string> Markers;
+    bool unhooked;
+    // Read anew before every piece: a second invocation or a tool marker written later ends the showing for good and
+    // takes back what was shown (Finish then refuses the run).
+    bool Hooked(){
+        if(unhooked || Markers==null)return false;
+        string marks;
+        try{marks=Markers();}catch(IOException){return false;}catch(UnauthorizedAccessException){return false;}
+        int calls=0,other=0;
+        foreach(var raw in (marks??"").Split('\n')){string m=raw.Trim();if(m=="invocation")calls++;else if(m.Length>0)other++;}
+        if(calls>1 || other>0){unhooked=true;live.Reset();return false;}
+        return calls==1;
+    }
     public bool Stopped{get{return stop!=null;}}
-    public void Stop(LlmException e){if(stop==null)stop=e;}
+    // A run that is refused takes back what it showed. (A refusal that only Finish finds is shown by the advice
+    // window as an error, which replaces the preview there.)
+    public void Stop(LlmException e){if(stop==null){stop=e;live.Reset();}}
     static LlmException ToolUse(){return new LlmException("Antigravity的模型嘗試使用工具，已拒絕這次回覆。",false);}
     public void Feed(string raw){
         if(stop!=null)return;
@@ -249,6 +275,7 @@ sealed class AgyRun {
             var s=LlmJson.Obj(d,"step_update");
             if(!started || s.ContainsKey("tool_name") || s.ContainsKey("tool_info") || s.ContainsKey("subagent_info") ||
                !TextSteps.Contains(LlmJson.Str(s,"step_type")))Stop(ToolUse());
+            else if(LlmJson.Str(s,"step_type")=="agent_response" && Hooked())live.Add(LlmJson.Get(s,"text_delta") as string);
         }else if(kind=="result"){
             var r=LlmJson.Obj(d,"result");
             finished=true;status=LlmJson.Str(r,"status");response=LlmJson.Str(r,"response");error=LlmJson.Str(r,"error");

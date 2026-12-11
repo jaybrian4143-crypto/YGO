@@ -2,6 +2,12 @@
 
 啟動器在更新後第一次開啟時，會顯示尚未看過的各版內容。每個版本一節，標題為「## 版號」。
 
+## 1.0.13
+
+- 其餘接入方式（Claude訂閱、Antigravity方案、OpenAI API、Gemini API、ChatGPT方案）的回答也會邊產生邊顯示。Antigravity的CLI到接近結束才送出文字，提早看到的內容有限。
+- Claude訂閱、OpenAI API、ChatGPT方案的回答下方會顯示token用量；Gemini API視服務回報而定，Antigravity不回報。
+- Claude訂閱與Antigravity方案的防作弊檢查不變：確認模型沒有使用工具之前不顯示文字。
+
 ## 1.0.12
 
 - 使用「Claude API」時，回答會邊產生邊顯示在建議視窗，不必等全文寫完。模型思考的階段仍沒有文字。

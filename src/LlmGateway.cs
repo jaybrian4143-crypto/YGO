@@ -59,11 +59,28 @@ static class LlmCall {
         try{return work();}finally{onText=outerText;onUsage=outerUsage;}
     }
     public static void Text(string soFar){var f=onText;if(f!=null)f(soFar);}
+    // The asking thread's text callback, for a route whose output is read on another thread (the two CLI routes).
+    public static Action<string> TextSink{get{return onText;}}
     public static void Usage(LlmUsage usage){var f=onUsage;if(f!=null)f(usage);}
 }
 // Tokens of one answer as the service counted them. Input is everything sent (cached parts included); CacheRead is
 // the part of it read from the service's cache; Output includes the model's thinking.
 sealed class LlmUsage {public long Input,CacheRead,Output;}
+// The text of an answer while a route reads it piece by piece: reported to the asker at most every
+// LlmProviders.TextEveryMs. Made on the asking thread; Add and Reset may then run on the thread that reads the output.
+sealed class LiveText {
+    readonly StringBuilder text=new StringBuilder();
+    readonly System.Diagnostics.Stopwatch since=System.Diagnostics.Stopwatch.StartNew();
+    readonly Action<string> sink=LlmCall.TextSink;
+    bool shown;
+    public void Add(string piece){
+        if(sink==null || string.IsNullOrEmpty(piece) || text.Length+piece.Length>LlmProviders.MaxReplyChars)return;
+        text.Append(piece);
+        if(!shown || since.ElapsedMilliseconds>=LlmProviders.TextEveryMs){shown=true;since.Restart();sink(text.ToString());}
+    }
+    // What was shown no longer stands (the service started the answer over).
+    public void Reset(){text.Clear();if(shown && sink!=null)sink("");shown=false;}
+}
 
 sealed class LlmRoute {
     public string Id,Name,Note,DefaultModel; public string[] Models; public bool NeedsKey;
@@ -414,10 +431,10 @@ static class LlmProviders {
         }
         if(!ValidKey(key))throw new LlmException("尚未儲存可用的API key，請在「LLM建議設定」輸入。",true);
         if(route=="anthropic")return Scrubbed(key,(system,prompt,timeout)=>AnthropicReply(Send("POST","https://api.anthropic.com/v1/messages",AnthropicHeaders(key,model),"application/json","text/event-stream",AnthropicBody(model,system,prompt,apiLevel),timeout,ReadAnthropic,true),key));
-        if(route=="openai")return Scrubbed(key,(system,prompt,timeout)=>OpenAIReply(Post("https://api.openai.com/v1/responses",
-            new Dictionary<string,string>{{"Authorization","Bearer "+key}},OpenAIBody(model,system,prompt,apiLevel),timeout),key));
-        if(route=="gemini")return Scrubbed(key,(system,prompt,timeout)=>GeminiReply(Post("https://generativelanguage.googleapis.com/v1beta/interactions",
-            new Dictionary<string,string>{{"x-goog-api-key",key}},GeminiBody(model,system,prompt,apiLevel),timeout),key));
+        if(route=="openai")return Scrubbed(key,(system,prompt,timeout)=>OpenAIStreamReply(Send("POST","https://api.openai.com/v1/responses",
+            new Dictionary<string,string>{{"Authorization","Bearer "+key}},"application/json","text/event-stream",OpenAIBody(model,system,prompt,apiLevel),timeout,LlmChatGpt.ReadEvents,true),key));
+        if(route=="gemini")return Scrubbed(key,(system,prompt,timeout)=>GeminiReply(Send("POST","https://generativelanguage.googleapis.com/v1beta/interactions",
+            new Dictionary<string,string>{{"x-goog-api-key",key}},"application/json","text/event-stream",GeminiBody(model,system,prompt,apiLevel),timeout,ReadGemini,true),key));
         throw new LlmException("不支援的接入方式。",true);
     }
     // The Gemini models whose thinking stops at high; xhigh exists on gemini-4-hydrogen and gemini-4-neon (Interactions
@@ -505,7 +522,7 @@ static class LlmProviders {
         if(AnthropicFallback(model))body["fallbacks"]="default";
         return LlmJson.Write(body);
     }
-    static long Number(Dictionary<string,object> d,string key){
+    public static long Number(Dictionary<string,object> d,string key){
         object v=LlmJson.Get(d,key);
         try{return v==null || v is string?0:Convert.ToInt64(v);}catch(InvalidCastException){return 0;}catch(OverflowException){return 0;}catch(FormatException){return 0;}
     }
@@ -618,7 +635,43 @@ static class LlmProviders {
     public static string OpenAIBody(string model,string system,string prompt,string effort=LlmRoutes.DefaultApiEffort){
         return LlmJson.Write(LlmJson.O("model",model,
             "input",new object[]{LlmJson.O("role","developer","content",system),LlmJson.O("role","user","content",prompt)},
-            "reasoning",LlmJson.O("effort",effort),"service_tier","default","store",false));
+            "reasoning",LlmJson.O("effort",effort),"service_tier","default","store",false,"stream",true));
+    }
+    // The streamed reply (stream: true; streaming guide of the API docs, read 2026-12-12): LlmChatGpt.ReadEvents
+    // collects the events up to the one that ends the response and reports the text as response.output_text.delta
+    // brings it. The response object of response.completed or response.incomplete is then read as an unstreamed
+    // reply; a failure inside the stream is no HTTP status.
+    public static string OpenAIStreamReply(HttpReply r,string key=null){
+        if(r.Status!=200)return OpenAIReply(r,key);
+        Dictionary<string,object> end=null;string kind="";var deltas=new StringBuilder();bool any=false;
+        foreach(var ev in LlmChatGpt.Events(r.Body)){
+            any=true;string type=LlmJson.Str(ev,"type");
+            if(type=="response.output_text.delta")deltas.Append(LlmJson.Str(ev,"delta"));
+            else if(type=="response.completed" || type=="response.incomplete" || type=="response.failed" || type=="error"){end=ev;kind=type;break;}
+        }
+        if(end==null){
+            // Not a stream after all: a whole response object, as an unstreamed reply has it.
+            if(!any && LlmJson.Parse(r.Body).ContainsKey("output"))return OpenAIReply(r,key);
+            throw new LlmException("OpenAI的回覆在完成前中斷，請再問一次。",false);
+        }
+        if(kind=="response.failed" || kind=="error"){
+            var e=kind=="error"?(LlmJson.Get(end,"error") is Dictionary<string,object>?LlmJson.Obj(end,"error"):end):LlmJson.Obj(LlmJson.Obj(end,"response"),"error");
+            string code=LlmJson.Str(e,"code");
+            if(code==StreamBroken)throw new LlmException("OpenAI的回覆在完成前中斷，請再問一次。",false);
+            if(OpenAIPolicyCode(code))throw new LlmException(RefusalText("OpenAI",code)+Rephrase,false);
+            string said=Scrub(LlmJson.Str(e,"message"),key);
+            throw new LlmException("OpenAI API在回覆途中回報錯誤"+(said.Length>0?"："+(said.Length>200?said.Substring(0,200):said):"。"),code=="insufficient_quota");
+        }
+        var response=LlmJson.Obj(end,"response");
+        ReportOpenAIUsage(response);
+        if(kind=="response.completed" && OutputText(response).Length==0 && RefusalPart(response)==null && deltas.Length>0)return deltas.ToString();
+        return OpenAIReply(new HttpReply{Status=200,Body=LlmJson.Write(response)},key);
+    }
+    // usage of a Responses API response object: input_tokens counts the cached part too (input_tokens_details).
+    public static void ReportOpenAIUsage(Dictionary<string,object> response){
+        var used=LlmJson.Obj(response,"usage");
+        if(used.Count==0)return;
+        LlmCall.Usage(new LlmUsage{Input=Number(used,"input_tokens"),CacheRead=Number(LlmJson.Obj(used,"input_tokens_details"),"cached_tokens"),Output=Number(used,"output_tokens")});
     }
     public static string OpenAIReply(HttpReply r,string key=null){
         var data=LlmJson.Parse(r.Body);
@@ -654,7 +707,99 @@ static class LlmProviders {
     // tier (docs read 2026-12-11).
     public static string GeminiBody(string model,string system,string prompt,string effort=LlmRoutes.DefaultApiEffort){
         return LlmJson.Write(LlmJson.O("model",model,"system_instruction",system,"input",prompt,
-            "generation_config",LlmJson.O("thinking_level",effort),"store",false));
+            "generation_config",LlmJson.O("thinking_level",effort),"store",false,"stream",true));
+    }
+    // One event stream read event by event: take gets each event's JSON (null for one that cannot be read) and returns
+    // true once the stream has said its last. A reply that is no event stream (an HTTP error's JSON body) is returned
+    // whole; an event stream returns null. One line, one event's data and a plain body are each bounded.
+    public static string ReadSse(TextReader reader,Func<Dictionary<string,object>,bool> take){
+        var data=new StringBuilder();var line=new StringBuilder();var raw=new StringBuilder();
+        bool events=false,plain=false,done=false,cr=false;
+        Action<string> one=s=>{
+            if(plain){raw.Append(s).Append('\n');if(raw.Length>MaxReplyChars)throw TooLong();return;}
+            if(!events){
+                if(s.Trim().Length==0)return;
+                if(s.TrimStart().StartsWith("{",StringComparison.Ordinal)){plain=true;raw.Append(s).Append('\n');return;}
+                events=true;
+            }
+            if(s.StartsWith("data:",StringComparison.Ordinal)){
+                if(data.Length+s.Length>MaxReplyChars)throw TooLong();
+                data.Append(s.Substring(5).TrimStart(' ')).Append('\n');return;
+            }
+            if(s.Length>0 || data.Length==0)return;
+            var e=LlmJson.Parse(data.ToString());data.Clear();
+            done=take(e.Count==0?null:e);
+        };
+        var buffer=new char[8192];int n;
+        while(!done && (n=reader.Read(buffer,0,buffer.Length))>0){
+            for(int i=0;i<n && !done;i++){
+                char c=buffer[i];
+                if(c=='\n' && cr){cr=false;continue;}
+                cr=c=='\r';
+                if(c!='\r' && c!='\n'){line.Append(c);if(line.Length>MaxReplyChars)throw TooLong();continue;}
+                one(line.ToString());line.Clear();
+            }
+        }
+        if(!done && line.Length>0){one(line.ToString());if(!plain && !done)one("");}
+        return plain?raw.ToString():null;
+    }
+    // The streamed interaction (stream: true; "Streaming interactions" page of the Gemini API docs, read 2026-12-12)
+    // as the JSON an unstreamed reply would be: the text of the last model_output step, the status and the usage of
+    // interaction.completed. step.start names each step's type by its index; step.delta brings text deltas. An
+    // error inside the stream, an event that cannot be read or an early end is marked in_stream for GeminiReply.
+    public static string ReadGemini(TextReader reader){
+        var live=new LiveText();var text=new StringBuilder();var kinds=new Dictionary<string,string>();string answering=null;
+        string status=null;Dictionary<string,object> usage=null,error=null;bool done=false;
+        Func<Dictionary<string,object>> broken=()=>LlmJson.O("code",StreamBroken,"message","");
+        string plain=ReadSse(reader,e=>{
+            if(e==null){error=broken();return true;}
+            string type=LlmJson.Str(e,"event_type");
+            string index=Convert.ToString(LlmJson.Get(e,"index"),System.Globalization.CultureInfo.InvariantCulture);
+            if((type=="step.start" || type=="step.delta") && !(LlmJson.Get(e,"index") is int)){error=broken();return true;}
+            if(type=="step.start"){
+                string kind=LlmJson.Str(LlmJson.Obj(e,"step"),"type");
+                kinds[index]=kind;
+                // As the unstreamed reply is read: the answer is the last model_output step.
+                if(kind=="model_output"){
+                    text.Clear();live.Reset();answering=index;
+                    // The step may open with content of its own; the deltas add to it.
+                    foreach(var part in LlmJson.Items(LlmJson.Obj(e,"step"),"content")){
+                        if(LlmJson.Str(part,"type")!="text")continue;
+                        object opening=LlmJson.Get(part,"text");
+                        if(!(opening is string)){error=broken();return true;}
+                        text.Append((string)opening);live.Add((string)opening);
+                    }
+                }
+            }else if(type=="step.delta"){
+                var delta=LlmJson.Obj(e,"delta");
+                string kind;
+                if(LlmJson.Str(delta,"type").Length==0){error=broken();return true;}
+                // Text of a step that never started cannot be placed; text of a step that is not the answer now
+                // (a thought, or an earlier output step) is not part of it.
+                if(!kinds.TryGetValue(index,out kind)){error=broken();return true;}
+                if(LlmJson.Str(delta,"type")!="text" || index!=answering)return false;
+                object piece=LlmJson.Get(delta,"text");
+                if(!(piece is string)){error=broken();return true;}
+                text.Append((string)piece);
+                if(text.Length>MaxReplyChars)throw TooLong();
+                live.Add((string)piece);
+            }else if(type=="error" || (type.Length==0 && e.ContainsKey("error"))){error=LlmJson.Obj(e,"error");done=true;return true;}
+            else if(type.Length==0){error=broken();return true;}
+            else if(type.StartsWith("interaction.",StringComparison.Ordinal) && type!="interaction.created" && type!="interaction.status_update"){
+                var interaction=LlmJson.Obj(e,"interaction");
+                status=LlmJson.Str(interaction,"status");
+                if(status.Length==0)status=type=="interaction.completed"?"completed":type.Substring("interaction.".Length);
+                usage=LlmJson.Obj(interaction,"usage");
+                if(usage.Count==0)usage=LlmJson.Obj(e,"usage");
+                done=true;return true;
+            }
+            return false;
+        });
+        if(plain!=null)return plain;
+        if(error!=null)return LlmJson.Write(LlmJson.O("in_stream",true,"error",error));
+        if(!done)return LlmJson.Write(LlmJson.O("in_stream",true,"error",broken()));
+        return LlmJson.Write(LlmJson.O("status",status,"usage",usage,
+            "steps",new object[]{LlmJson.O("type","model_output","content",new object[]{LlmJson.O("type","text","text",text.ToString())})}));
     }
     // The Interactions API's error codes for a request or an answer its content checks turned down (its error object
     // carries a snake_case code). The other 400 codes (invalid_request, failed_precondition...) are not among them.
@@ -666,8 +811,22 @@ static class LlmProviders {
             if(Array.IndexOf(GeminiBlockCodes,code)>=0)throw new LlmException(RefusalText("Gemini",code)+Rephrase,false);
             throw HttpError("Gemini API",r.Status,LlmJson.Str(error,"message"),false,key);
         }
+        // Something went wrong inside the stream, after the 200: no HTTP status to show.
+        if(Equals(LlmJson.Get(data,"in_stream"),true)){
+            var inStream=LlmJson.Obj(data,"error");string code=LlmJson.Str(inStream,"code");
+            if(Array.IndexOf(GeminiBlockCodes,code)>=0)throw new LlmException(RefusalText("Gemini",code)+Rephrase,false);
+            if(code==StreamBroken)throw new LlmException("Gemini API的回覆在完成前中斷，請再問一次。",false);
+            string said=Scrub(LlmJson.Str(inStream,"message"),key);
+            throw new LlmException("Gemini API在回覆途中回報錯誤"+(said.Length>0?"："+(said.Length>200?said.Substring(0,200):said):"。"),false);
+        }
         string status=LlmJson.Str(data,"status");
         if(status.Length>0 && status!="completed")throw new LlmException("Gemini的回覆未完成（"+status+"）。",false);
+        // The usage field names are taken from the API reference by memory of its shape and are not confirmed by a
+        // real reply: where they are absent, no usage is reported.
+        var counted=LlmJson.Obj(data,"usage");
+        if(counted.ContainsKey("total_input_tokens") || counted.ContainsKey("total_output_tokens"))
+            LlmCall.Usage(new LlmUsage{Input=Number(counted,"total_input_tokens"),CacheRead=Number(counted,"total_cached_tokens"),
+                Output=Number(counted,"total_output_tokens")+Number(counted,"total_thought_tokens")});
         var last=LlmJson.Items(data,"steps").LastOrDefault(s=>LlmJson.Str(s,"type")=="model_output");
         string text=last==null?"":string.Concat(LlmJson.Items(last,"content").Where(c=>LlmJson.Str(c,"type")=="text").Select(c=>LlmJson.Str(c,"text")));
         if(text.Length==0)throw new LlmException("Gemini沒有回覆文字。",false);
@@ -772,7 +931,7 @@ static class LlmProviders {
 static class LlmClaudeCode {
     static readonly string[] Switches={"-p","--safe-mode","--no-session-persistence","--tools","","--strict-mcp-config",
         "--disable-slash-commands","--setting-sources","","--restricted","--permission-prompts","none",
-        "--output-format","stream-json","--verbose"};
+        "--output-format","stream-json","--verbose","--include-partial-messages"};
     // The thinking levels a player can choose, the default first. Medium by default, no low, and every level above it
     // (decided 2026-12-09; every level waits AdvisorHub.TimeoutMs). Opus 5.5, Sonnet 5.5 and Haiku 5.5 take all of them and
     // default to medium themselves; Claude Code lowers a level a model lacks to the highest one it has, and an
@@ -836,11 +995,19 @@ static class LlmClaudeCode {
             File.WriteAllText(systemFile,system,new UTF8Encoding(false));
             using(var p=Process.Start(StartInfo(exe,model,systemFile,work,effort))){
                 string stdout,stderr;
-                bool exited=Finish(p,prompt,timeoutMs,out stdout,out stderr);
+                // --include-partial-messages adds the API's own stream events to the output, one per line: the text
+                // deltas are shown as they come. A new message starts the text over (the CLI's own retry after a stop).
+                var shown=new PartialText();
+                // The stream events are for the showing alone: Reply does not read them, so they are not kept.
+                bool exited=Finish(p,prompt,timeoutMs,out stdout,out stderr,line=>{Partial(line,shown);return !line.TrimStart().StartsWith("{\"type\":\"stream_event\"",StringComparison.Ordinal);});
                 if(LlmCall.Cancelled)throw LlmCall.Stopped();
                 if(!exited)
                     throw new LlmException("等待Claude Code回覆逾時。"+(Effort(effort)==DefaultEffort?"":"思考程度越高越慢，可在「LLM建議設定」調低（下一局生效）。"),false);
-                return Reply(stdout,stderr);
+                string answer=Reply(stdout,stderr);
+                // Reply's own checks come first, with their own words. What ended the showing (a tool use seen only in
+                // a stream event, among others) refuses the finished answer too.
+                if(shown.Blocked)throw new LlmException("Claude Code的這次回覆沒有通過防作弊檢查（執行中出現工具使用或額外的回合），已拒絕。",false);
+                return answer;
             }
         }finally{try{File.Delete(systemFile);}catch(IOException){}catch(UnauthorizedAccessException){}}
     }
@@ -848,8 +1015,57 @@ static class LlmClaudeCode {
     // reads it would otherwise block the write (an input larger than the pipe's buffer) and the wait would never start.
     // False when the child is still running at timeoutMs; it is then ended with its own child processes. A question
     // that is cancelled (LlmCall) ends them at once, and the wait returns as for a child that exited by itself.
-    public static bool Finish(Process p,string input,int timeoutMs,out string stdout,out string stderr){
-        Task<string> output=p.StandardOutput.ReadToEndAsync(), errors=p.StandardError.ReadToEndAsync();
+    // What may be shown of a run while it goes on, under the same conditions Reply sets for the finished run: nothing
+    // before the init line has shown that the model is offered no tool and no MCP server, and nothing more once a
+    // tool use or a user turn other than the CLI's own safety retry has appeared (Reply then refuses the run).
+    public sealed class PartialText {
+        public readonly LiveText Live=new LiveText();
+        public bool Started,Blocked;
+        public int Retries;
+    }
+    public static void Partial(string line,PartialText shown){
+        string text=line.Trim();
+        if(shown.Blocked || text.Length==0 || text[0]!='{')return;
+        var d=LlmJson.Parse(text);string kind=LlmJson.Str(d,"type");
+        if(kind=="system" && LlmJson.Str(d,"subtype")=="init"){
+            if(LlmJson.Count(d,"tools")!=0 || LlmJson.Count(d,"mcp_servers")!=0)Block(shown);else shown.Started=true;
+        }else if(kind=="user"){
+            // One safety retry of the CLI's own is a run Reply accepts; a second one is not.
+            if(!(Equals(LlmJson.Get(d,"isSynthetic"),true) && Equals(LlmJson.Get(d,"refusal_retry"),true)) || ++shown.Retries>1)Block(shown);
+        }else if(kind=="assistant"){
+            if(LlmJson.Items(LlmJson.Obj(d,"message"),"content").Any(b=>LlmJson.Str(b,"type").EndsWith("tool_use",StringComparison.Ordinal)))Block(shown);
+        }else if(kind=="stream_event"){
+            var e=LlmJson.Obj(d,"event");string type=LlmJson.Str(e,"type");
+            if(type=="message_start")shown.Live.Reset();
+            else if(type=="content_block_start"){
+                if(LlmJson.Str(LlmJson.Obj(e,"content_block"),"type").EndsWith("tool_use",StringComparison.Ordinal))Block(shown);
+            }else if(type=="content_block_delta" && shown.Started){
+                var delta=LlmJson.Obj(e,"delta");
+                if(LlmJson.Str(delta,"type")=="text_delta")shown.Live.Add(LlmJson.Str(delta,"text"));
+            }
+        }
+    }
+    static void Block(PartialText shown){shown.Blocked=true;shown.Live.Reset();}
+    // The output line by line, each handed to onLine before the next is read. An asynchronous read, as ReadToEndAsync
+    // is: a pipe that some other process keeps open holds no thread here.
+    static async Task<string> ReadLines(StreamReader reader,Func<string,bool> onLine){
+        var all=new StringBuilder();string one;bool full=false;
+        while((one=await reader.ReadLineAsync().ConfigureAwait(false))!=null){
+            bool keep=true;
+            try{keep=onLine(one);}catch(Exception){}
+            // The first kept line that does not fit ends the keeping for good: a later, shorter result line must not
+            // stand without the lines before it (they may hold a tool use). The run then has no result and is refused.
+            if(!keep || full)continue;
+            if(all.Length+one.Length>LlmProviders.MaxReplyChars){full=true;continue;}
+            all.Append(one).Append('\n');
+        }
+        return all.ToString();
+    }
+    // onLine: called with each line of the output as it is written (on the reading thread), where the caller shows
+    // the answer while it comes; it says whether the line is kept for the returned output.
+    public static bool Finish(Process p,string input,int timeoutMs,out string stdout,out string stderr,Func<string,bool> onLine=null){
+        Task<string> errors=p.StandardError.ReadToEndAsync();
+        Task<string> output=onLine==null?p.StandardOutput.ReadToEndAsync():ReadLines(p.StandardOutput,onLine);
         var bytes=Encoding.UTF8.GetBytes(input);
         // Every failure here ends in a missing or refused reply anyway; caught so the task never faults unobserved.
         var feed=Task.Run(()=>{try{p.StandardInput.BaseStream.Write(bytes,0,bytes.Length);p.StandardInput.Close();}catch(Exception){}});
@@ -872,6 +1088,7 @@ static class LlmClaudeCode {
     // stop_details). It is reported as refused, in the launcher's own words, so that the advice hub can ask once more.
     public static string Reply(string stdout,string stderr){
         bool started=false;string result=null,stop="",category="";bool failed=false;int turns=-1,stops=-1,retries=0,others=0,toolUses=0;
+        Dictionary<string,object> usage=null;
         foreach(var raw in stdout.Split('\n')){
             string line=raw.Trim();if(line.Length==0 || line[0]!='{')continue;
             var d=LlmJson.Parse(line);string type=LlmJson.Str(d,"type");
@@ -888,9 +1105,15 @@ static class LlmClaudeCode {
                 if(kind.Length>0)category=kind;
             }else if(type=="result" && started){
                 result=LlmJson.Str(d,"result");failed=Equals(LlmJson.Get(d,"is_error"),true);stop=LlmJson.Str(d,"stop_reason");
+                usage=LlmJson.Obj(d,"usage");
                 object n=LlmJson.Get(d,"num_turns");turns=n is int?(int)n:-1;
                 object s=LlmJson.Get(d,"safety_stops");stops=s is int?(int)s:-1;
             }
+        }
+        if(usage!=null && usage.Count>0){
+            long read=LlmProviders.Number(usage,"cache_read_input_tokens");
+            LlmCall.Usage(new LlmUsage{Input=LlmProviders.Number(usage,"input_tokens")+read+LlmProviders.Number(usage,"cache_creation_input_tokens"),
+                CacheRead=read,Output=LlmProviders.Number(usage,"output_tokens")});
         }
         if(!started)throw new LlmException("Claude Code沒有正常啟動"+Detail(stderr)+"。請確認已安裝最新版並登入。",true);
         if(result==null)throw new LlmException("Claude Code沒有回覆"+Detail(stderr)+"。",false);

@@ -37,6 +37,11 @@ sealed class Lobby : Form {
     readonly Label status=new Label{AutoSize=false};
     readonly Button reload=new Button{Text="重新整理主機",Enabled=false};
     readonly Button refresh=new Button{Text="尋找主機"}, join=new Button{Text="加入主機"}, create=new Button{Text="開設主機"}, copy=new Button{Text="複製邀請碼",Enabled=false};
+    readonly Button agent=new Button{Text="LLM建議設定"};
+    // While the lobby stays open: the game sends its public board through the gateway pipe, and the advice window (F9 in a
+    // duel) asks with this player's own route and credentials.
+    readonly AdvisorHub advisor;
+    readonly LlmGateway llm;
     string dir;
     Beacon beacon;
     Process server;
@@ -44,6 +49,13 @@ sealed class Lobby : Form {
     bool busy,ownServer,closing;
     public Lobby(){
         Text="YGO 區網版  v"+Release.Version;AutoScaleMode=AutoScaleMode.Dpi;
+        // The Form constructor installed the UI thread's synchronization context; the hub posts every pipe message to it.
+        // A duel's label and its answerer come from one read of the settings file (the last argument); the label alone
+        // is read again later, to tell the window that the settings have changed since.
+        advisor=new AdvisorHub(SynchronizationContext.Current??new WindowsFormsSynchronizationContext(),null,
+            ()=>LlmRoutes.Label(LlmSettings.Load(Game.Profile)),()=>LlmSettings.TranscriptFolder(Game.Profile),
+            AdvisorRecord.FallbackFolder(Game.Profile),()=>AdvisorPick.From(LlmSettings.Load(Game.Profile)));
+        llm=new LlmGateway(LlmGateway.PipeName,advisor);
         ClientSize=new Size(510,424); FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
         Font=new Font("Microsoft JhengHei UI",10);
         var l1=new Label{Text="同一個區網或VPN上的主機"};Place(l1,18,14,323,24);Place(refresh,362,10,130,32);
@@ -52,7 +64,7 @@ sealed class Lobby : Form {
         Place(code,18,185,322,28);Place(join,351,181,141,34);
         var l3=new Label{Text="在這個網路開設主機"};Place(l3,18,234,300,24);
         Place(links,18,262,322,29);Place(create,351,257,141,34);
-        Place(reload,18,304,150,34);Place(copy,351,304,141,34);Place(status,18,350,474,65);
+        Place(reload,18,304,150,34);Place(agent,178,304,163,34);Place(copy,351,304,141,34);Place(status,18,350,474,65);
         links.Items.AddRange(Link.All());if(links.Items.Count>0)links.SelectedIndex=0;
         hosts.DoubleClick+=async (s,e)=>{if(join.Enabled)await Work(Join);};
         refresh.Click+=async (s,e)=>await Work(Scan);
@@ -67,10 +79,21 @@ sealed class Lobby : Form {
             else await Work(Create);
         };
         copy.Click+=(s,e)=>{try { Clipboard.SetText(Beacon.Invite(((Link)links.SelectedItem).IP));status.Text="邀請碼已複製，可以傳給朋友。"; }catch(Exception ex){status.Text=ex.Message;}};
+        agent.Click+=(s,e)=>{
+            // A settings file that cannot be read now (another program holds it) keeps the dialog shut: opened on empty
+            // settings, a save would replace the file.
+            LlmSettings settings;
+            try{settings=LlmSettings.Load(Game.Profile);}
+            catch(IOException ex){MessageBox.Show(this,"暫時無法讀取LLM建議的設定（"+ex.GetType().Name+"），請稍後再試。","YGO區網版");return;}
+            catch(UnauthorizedAccessException ex){MessageBox.Show(this,"沒有權限讀取LLM建議的設定（"+ex.GetType().Name+"）。","YGO區網版");return;}
+            // A saved transcript folder goes to the hub at once: the settings file may not be readable when a duel ends.
+            using(var f=new LlmSettingsForm(settings,llm.Problem))if(f.ShowDialog(this)==DialogResult.OK)advisor.FolderSaved(settings.Transcripts);
+        };
         Shown+=async (s,e)=>{dir=Game.Dir();await Work(Scan);};
         FormClosing+=OnClose;
     }
     void Place(Control c,int x,int y,int w,int h){c.SetBounds(x,y,w,h);Controls.Add(c);}
+    protected override void Dispose(bool disposing){if(disposing){llm.Dispose();advisor.Dispose();}base.Dispose(disposing);}
     void UpdateControls(){
         bool idle=server==null && starting==null;
         create.Text=idle?"開設主機":"結束主機";

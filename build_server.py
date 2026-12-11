@@ -52,7 +52,8 @@ def compile_project(source, prefix, project_file, patch, build, csc, translation
         defines = "TRACE"
         if translations is not None:
             defines += ";YGO_MASTER_CLIENT"
-            files.append(str(translations / "PveText.cs"))
+            subprocess.run(["git", "apply", "--whitespace=error", str(translations / "llm-advisor.patch")], cwd=base, check=True)
+            files.extend(str(translations / name) for name in ("PveText.cs", "LlmAgentCore.cs", "LlmAdvisor.cs"))
             options.append("/resource:" + str(translations / "DuelStarter.zh-TW.json") + ",DuelStarter.zh-TW.json")
         else:
             server_dir = patch.parent

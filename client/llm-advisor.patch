@@ -1,0 +1,34 @@
+--- a/YgoMasterClient/DuelDll.cs
++++ b/YgoMasterClient/DuelDll.cs
+@@ -265,6 +265,7 @@
+             }
+ 
+             DuelTapSync.ClearState();
++            AdvisorBegin(gameMode);
+         }
+ 
+         public static void OnDuelEnd()
+@@ -275,6 +276,7 @@
+             activePlayerFieldEffectInstance = IntPtr.Zero;
+             DuelTapSync.ClearState();
+             DuelEmoteHelper.OnEndDuel();
++            AdvisorEnd();
+         }
+ 
+         static void ClearEngineState()
+@@ -413,6 +415,7 @@
+ 
+         static int RunEffect(int id, int param1, int param2, int param3)
+         {
++            AdvisorQueue(id, param1, param2, param3);
+             if (IsPvpDuel || IsPvpSpectator)
+             {
+                 DuelEmoteHelper.OnRunEffect((DuelViewType)id, param1, param2, param3);
+@@ -466,6 +469,7 @@
+ 
+         public static int DLL_DuelSysAct()
+         {
++            AdvisorPoll();
+             if (IsPvpDuel || IsPvpSpectator)
+             {
+                 if (LastSysActLogTime < DateTime.UtcNow - TimeSpan.FromSeconds(3))

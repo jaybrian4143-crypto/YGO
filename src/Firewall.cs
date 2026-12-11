@@ -8,10 +8,26 @@ using System.Threading;
 
 static class Firewall {
     public static void Ensure(Link link,CancellationToken token) {
-        var ip=link.IP.ToString();var index=link.Index.ToString(CultureInfo.InvariantCulture);
-        var sid=WindowsIdentity.GetCurrent().User.Value;
-        var setup=@"$ErrorActionPreference='Stop'
+        var setup=Script(link.IP.ToString(),link.Index.ToString(CultureInfo.InvariantCulture),WindowsIdentity.GetCurrent().User.Value);
+        token.ThrowIfCancellationRequested();
+        if(Run(setup,false)==0)return;
+        token.ThrowIfCancellationRequested();
+        if(Run(setup,true)!=0)throw new InvalidOperationException("Windows未完成所選網路的防火牆或HTTP設定。");
+    }
+    // Checks the selected network's firewall rules and HTTP registration, and repairs them when $apply is set (Run).
+    // Windows keeps a rule's remote addresses as 26.0.0.0/255.0.0.0 and a single address without /32, so they are put in
+    // the routes' prefix form before the comparison; compared as stored they never matched, and every host start asked
+    // for UAC to rewrite the same rule.
+    internal static string Script(string ip,string index,string sid) {
+        return @"$ErrorActionPreference='Stop'
 $ip='"+ip+@"'; $sid='"+sid+@"'; $idx="+index+@"
+function ConvertTo-Prefix([string]$address){
+  $p=$address.Split('/'); $mask=$null
+  if($p.Count -eq 1){return $address+'/32'}
+  if($p.Count -ne 2 -or $p[1] -match '^\d+$' -or ![Net.IPAddress]::TryParse($p[1],[ref]$mask)){return $address}
+  $bits=0; foreach($b in $mask.GetAddressBytes()){$bits+=[Convert]::ToString($b,2).Replace('0','').Length}
+  return $p[0]+'/'+$bits
+}
 $a=Get-NetIPAddress -AddressFamily IPv4 -IPAddress $ip -InterfaceIndex $idx -ErrorAction Stop
 $name=$a.InterfaceAlias; $uri='http://'+$ip+':4989/'
 $routes=@(Get-NetRoute -InterfaceIndex $idx -AddressFamily IPv4 | ForEach-Object {$_.DestinationPrefix} |
@@ -21,7 +37,7 @@ $all=$true
 foreach($proto in 'TCP','UDP') {
   $id='YGO-LAN-'+$ip+'-'+$proto; $r=Get-NetFirewallRule -Name $id -ErrorAction SilentlyContinue
   if(!$r -or $r.Enabled -ne 'True'){ $all=$false }
-  elseif(Compare-Object $routes @((Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $r).RemoteAddress | Sort-Object -Unique)){$all=$false}
+  elseif(Compare-Object $routes @((Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $r).RemoteAddress | ForEach-Object {ConvertTo-Prefix $_} | Sort-Object -Unique)){$all=$false}
 }
 $acl=(& netsh.exe http show urlacl ('url='+$uri) | Out-String)
 $hasAcl=$acl.Contains($uri) -and $acl.Contains($sid)
@@ -40,10 +56,6 @@ foreach($proto in 'TCP','UDP') {
   New-NetFirewallRule @argsRule | Out-Null
 }
 exit 0";
-        token.ThrowIfCancellationRequested();
-        if(Run(setup,false)==0)return;
-        token.ThrowIfCancellationRequested();
-        if(Run(setup,true)!=0)throw new InvalidOperationException("Windows未完成所選網路的防火牆或HTTP設定。");
     }
     static int Run(string script,bool apply) {
         var code="$apply=$"+(apply?"true":"false")+"\n"+script;

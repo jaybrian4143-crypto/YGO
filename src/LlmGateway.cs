@@ -1,0 +1,792 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.IO.Pipes;
+using System.Linq;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+
+// LLM routes and the gateway pipe of the advice window (src/LlmAdvisor.cs). The game (client/LlmAdvisor.cs) sends the
+// public board over a named pipe that only this Windows user can open; a question the player asks in the advice window
+// goes out with the player's own route: an API key kept with DPAPI, the player's own ChatGPT sign-in (LlmChatGpt.cs),
+// the player's own logged-in Claude Code with every tool off, or the player's own logged-in Antigravity CLI with its
+// tools fenced off (LlmAntigravity.cs). A key goes only to its provider's HTTPS endpoint; it never reaches the game, the
+// host or a log. Raw HTTP instead of the providers' SDKs: the launcher is built by the .NET Framework compiler (C# 5)
+// with no package restore, and the SDKs need newer runtimes.
+
+sealed class LlmException : Exception {
+    // Fatal: a setup problem every later question would hit as well (no route, bad key, tools not off).
+    // Refused: the model's safety check stopped this answer, on a route where the same question asked once more is
+    // worth a try (the two Claude routes). The advice hub then asks once more by itself (AdvisorHub.Answer).
+    public readonly bool Fatal,Refused;
+    public LlmException(string message,bool fatal,bool refused=false):base(message){Fatal=fatal;Refused=refused;}
+}
+
+delegate string LlmAsk(string system,string prompt,int timeoutMs);
+
+// The question a thread is answering can be given up (the advice window's cancel button, or its conversation closing).
+// The switch travels as the asking thread's own value, not as a parameter, so every route sees it without a change to
+// LlmAsk: an HTTPS call is aborted, a Claude Code or Antigravity run is ended with its child processes. A thread that
+// set none (the settings dialog's connection test) is never cancelled.
+static class LlmCall {
+    public const string CancelledText="已取消這次提問。";
+    [ThreadStatic] static CancellationToken token;
+    public static CancellationToken Token{get{return token;}}
+    public static bool Cancelled{get{return token.IsCancellationRequested;}}
+    // Runs work on this thread with stop as its switch; the switch that was set before comes back afterwards.
+    public static T Run<T>(CancellationToken stop,Func<T> work){
+        var outer=token;token=stop;
+        try{return work();}finally{token=outer;}
+    }
+    public static LlmException Stopped(){return new LlmException(CancelledText,false);}
+}
+
+sealed class LlmRoute {
+    public string Id,Name,Note,DefaultModel; public string[] Models; public bool NeedsKey;
+    // The thinking levels the player can choose on this route, the default first; null where the route fixes it (the
+    // ChatGPT plan route asks for low; on Antigravity the level is part of the model's name).
+    public string[] Efforts;
+    public override string ToString(){return Name;}
+}
+
+static class LlmRoutes {
+    // The thinking levels of the three API key routes, the default first (the player's decision, 2026-12-11: medium,
+    // high and xhigh as on the Claude subscription route, without its max, and never a fast mode). Declared above All,
+    // which uses it.
+    public const string DefaultApiEffort="medium";
+    public static readonly string[] ApiEfforts={DefaultApiEffort,"high","xhigh"};
+    public static string ApiEffort(string effort){return Array.IndexOf(ApiEfforts,effort)>=0?effort:DefaultApiEffort;}
+    // Model ids from the providers' docs and model pages, read 2026-12-08. The dialog's model box stays editable.
+    public static readonly LlmRoute[] All={
+        new LlmRoute{Id="anthropic",Name="Claude API（API key）",NeedsKey=true,DefaultModel="claude-opus-5-5",
+            Models=new[]{"claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5"},Efforts=ApiEfforts,
+            Note="以你自己的Anthropic API key呼叫Claude API，費用由你的帳號支付。預設claude-opus-5-5；claude-haiku-5-5較快。"},
+        new LlmRoute{Id="openai",Name="OpenAI API（API key）",NeedsKey=true,DefaultModel="gpt-6.2-astra",
+            Models=new[]{"gpt-6.2-astra","gpt-6.2-sol","gpt-6.1-terra","gpt-6-luna"},Efforts=ApiEfforts,
+            Note="以你自己的OpenAI API key呼叫Responses API，費用由你的帳號支付。"},
+        // Default from the SIWC inference guide's example request; the list is replaced by the account's own catalog
+        // (GET /v1/models) once signed in.
+        new LlmRoute{Id=LlmChatGpt.Route,Name="ChatGPT方案（Sign in with ChatGPT）",NeedsKey=false,DefaultModel="gpt-6.2-sol",
+            Models=new[]{"gpt-6.2-sol","gpt-6.2-astra","gpt-6.1-terra","gpt-6-luna"},
+            Note="以你自己的ChatGPT帳號登入（Sign in with ChatGPT），LLM建議的請求使用你的ChatGPT方案額度，YGO-LAN不另外收費。登入資訊以Windows帳戶加密存在這台電腦，不會送往主機。"},
+        new LlmRoute{Id="gemini",Name="Gemini API（API key）",NeedsKey=true,DefaultModel="gemini-4-hydrogen",
+            Models=new[]{"gemini-4-hydrogen","gemini-4-carbon","gemini-4-neon","gemini-3.8-flash"},Efforts=ApiEfforts,
+            Note="以你自己的Gemini API key呼叫Interactions API，費用由你的帳號支付。"},
+        new LlmRoute{Id="claude-code",Name="Claude訂閱（本機Claude Code）",NeedsKey=false,DefaultModel="claude-opus-5-5",
+            Models=new[]{"claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5"},Efforts=LlmClaudeCode.Efforts,
+            Note="使用這台電腦上你已登入的Claude Code（claude.exe），所有工具皆停用；啟動器不讀取也不保存其登入資訊。每次提問另需約2秒啟動時間。"},
+        // Slugs from `agy models` (agy 1.5.26, 2026-12-08); the slug carries the reasoning effort.
+        new LlmRoute{Id=LlmAntigravity.Route,Name="Antigravity方案（本機Antigravity CLI）",NeedsKey=false,DefaultModel="gemini-4-hydrogen-low",
+            Models=new[]{"gemini-4-hydrogen-low","gemini-4-neon-low","gemini-4-carbon-low","claude-sonnet-5-5-low","claude-opus-5-5-low"},
+            Note="使用這台電腦上你已登入的Antigravity CLI（agy.exe），工具由權限規則與hook封鎖並逐次檢查；啟動器不讀取其登入資訊。每次提問約需6至10秒。"},
+    };
+    public static LlmRoute Find(string id){return All.FirstOrDefault(r=>r.Id==id);}
+    // "Claude API · claude-opus-5-5": the saved route's name without the note in brackets, then its model, then the
+    // thinking level where the route offers a choice; "" while no route is set.
+    public static string Label(LlmSettings settings){
+        var r=Find(settings.Route);
+        if(r==null)return "";
+        int cut=r.Name.IndexOf('（');
+        string label=(cut>0?r.Name.Substring(0,cut):r.Name)+" · "+settings.Model(r.Id);
+        return r.Efforts==null?label:label+" · 思考程度"+settings.Effort(r.Id);
+    }
+}
+
+// Route, models, thinking levels, DPAPI-protected keys and the transcript folder in %LOCALAPPDATA%\YGO-LAN\llm.json.
+// Only this Windows user can decrypt a key.
+sealed class LlmSettings {
+    static readonly byte[] Entropy=Encoding.UTF8.GetBytes("YGO-LAN LLM gateway key v1");
+    readonly string path;
+    readonly Dictionary<string,string> models=new Dictionary<string,string>(), keys=new Dictionary<string,string>(),
+        efforts=new Dictionary<string,string>();
+    public string Route="";
+    // Where each duel's advice conversation is saved when the duel ends; "" deletes it instead.
+    public string Transcripts="";
+    // The file was there but did not hold settings; what Load returned is the empty start, not the player's choice.
+    public bool Damaged;
+    public LlmSettings(string profile){path=Path.Combine(profile,"llm.json");}
+    // The transcript folder for a duel that is closing. A damaged file throws like an unreadable one, so the hub keeps
+    // the folder it last read instead of taking the empty start for "do not save" and deleting the conversation.
+    public static string TranscriptFolder(string profile){
+        var s=Load(profile);
+        if(s.Damaged)throw new InvalidDataException();
+        return s.Transcripts;
+    }
+    public string FilePath{get{return path;}}
+    public static LlmSettings Load(string profile){
+        var s=new LlmSettings(profile);
+        // Only a file that is not there starts empty. One that cannot be reached (no access, in use) throws: File.Exists
+        // says false for it too, and the empty start would read as "keep no transcript" when a duel closes.
+        string text;
+        try{text=File.ReadAllText(s.path,Encoding.UTF8);}
+        catch(FileNotFoundException){return s;}catch(DirectoryNotFoundException){return s;}
+        try{
+            var data=new JavaScriptSerializer().DeserializeObject(text) as Dictionary<string,object>;
+            if(data==null)s.Damaged=true;
+            else{
+                s.Route=LlmJson.Str(data,"route");s.Transcripts=LlmJson.Str(data,"transcripts");
+                foreach(var e in LlmJson.Obj(data,"models"))if(e.Value is string)s.models[e.Key]=(string)e.Value;
+                foreach(var e in LlmJson.Obj(data,"keys"))if(e.Value is string)s.keys[e.Key]=(string)e.Value;
+                foreach(var e in LlmJson.Obj(data,"efforts"))if(e.Value is string)s.efforts[e.Key]=(string)e.Value;
+            }
+        }catch(ArgumentException){s.Damaged=true;}catch(InvalidOperationException){s.Damaged=true;}  // unreadable settings start empty; the player re-enters them
+        return s;
+    }
+    public void Save(){
+        Directory.CreateDirectory(Path.GetDirectoryName(path));
+        var data=new Dictionary<string,object>{{"route",Route},{"models",models},{"keys",keys},{"efforts",efforts},{"transcripts",Transcripts}};
+        // A temporary file of its own, so two saves at once cannot write into each other's. The launcher runs once per
+        // Windows session and its settings dialog is modal, so a second writer is rare: a launcher of this user in
+        // another Windows session, or the test host. The save that lands last then stands as a whole.
+        string temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+        try{
+            File.WriteAllText(temp,new JavaScriptSerializer().Serialize(data),new UTF8Encoding(false));
+            if(File.Exists(path))File.Replace(temp,path,null);else File.Move(temp,path);
+        }finally{try{File.Delete(temp);}catch(IOException){}catch(UnauthorizedAccessException){}}
+    }
+    public string Model(string route){
+        string m;if(models.TryGetValue(route,out m) && m.Length>0)return m;
+        var r=LlmRoutes.Find(route);return r==null?"":r.DefaultModel;
+    }
+    public void SetModel(string route,string model){models[route]=model.Trim();}
+    // The thinking level for a route that offers a choice: the saved level when the route still offers it, else the
+    // route's default (a hand-edited or outdated value never reaches the model); "" for a route without the choice.
+    public string Effort(string route){
+        var r=LlmRoutes.Find(route);
+        if(r==null || r.Efforts==null)return "";
+        string e;return efforts.TryGetValue(route,out e) && Array.IndexOf(r.Efforts,e)>=0?e:r.Efforts[0];
+    }
+    public void SetEffort(string route,string effort){efforts[route]=effort;}
+    public bool HasKey(string route){return keys.ContainsKey(route);}
+    public string Key(string route){
+        string blob;if(!keys.TryGetValue(route,out blob))return null;
+        try{return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(blob),Entropy,DataProtectionScope.CurrentUser));}
+        catch(CryptographicException){return null;}catch(FormatException){return null;}
+    }
+    public void SetKey(string route,string key){
+        if(string.IsNullOrEmpty(key)){keys.Remove(route);return;}
+        keys[route]=Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(key),Entropy,DataProtectionScope.CurrentUser));
+    }
+    // Deletes the route's saved key from the file; if the file cannot be written, the key stays in memory too, so the
+    // dialog still shows it as saved.
+    public void RemoveKey(string route){
+        string blob;if(!keys.TryGetValue(route,out blob))return;
+        keys.Remove(route);
+        try{Save();}catch{keys[route]=blob;throw;}
+    }
+    // Applies change and writes the file as one step. When either fails (a key that cannot be encrypted, a file that
+    // cannot be written), memory goes back to what it was, so a dialog left open after the error still holds what is
+    // on disk.
+    public void Change(Action<LlmSettings> change){
+        string route=Route,transcripts=Transcripts;
+        var now=new[]{models,keys,efforts};
+        var before=now.Select(d=>new Dictionary<string,string>(d)).ToArray();
+        try{change(this);Save();}
+        catch{
+            Route=route;Transcripts=transcripts;
+            for(int i=0;i<now.Length;i++){now[i].Clear();foreach(var e in before[i])now[i][e.Key]=e.Value;}
+            throw;
+        }
+    }
+}
+
+// Named pipe server. One message per connection from the game: {"type":"advisor-snapshot",...} or
+// {"type":"advisor-event",...}, answered with {"ok":true} or {"ok":false,"error"}. Nothing that arrives here reaches a
+// model by itself; the launcher asks only when the player sends a question. The pipe's DACL admits only this Windows
+// user (network logons are denied outright), and one instance always stays open so another account cannot take over
+// the name.
+sealed class LlmGateway : IDisposable {
+    public const int MaxRequestBytes=1<<20;
+    public static readonly string[] Events={"begin","end","toggle"};
+    public static string PipeName{get{return "YGO-LAN-LLM-"+WindowsIdentity.GetCurrent().User.Value;}}
+    readonly string pipe;
+    readonly IAdvisorSink sink;
+    readonly Thread listener;
+    volatile bool done;
+    volatile string problem;
+    public string Problem{get{return problem;}}
+    public LlmGateway(string pipe,IAdvisorSink sink){
+        this.pipe=pipe;this.sink=sink;
+        if(Exists(pipe)){problem="LLM建議的管道已被其他程式占用，遊戲暫時無法把局面送到建議視窗。";return;}
+        listener=new Thread(Listen){IsBackground=true,Name="LLM gateway"};listener.Start();
+    }
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool WaitNamedPipe(string name,int timeout);
+    static bool Exists(string name){return WaitNamedPipe(@"\\.\pipe\"+name,1) || Marshal.GetLastWin32Error()!=2;}
+    public static PipeSecurity Security(){
+        var security=new PipeSecurity();
+        security.SetAccessRuleProtection(true,false);
+        security.AddAccessRule(new PipeAccessRule(WindowsIdentity.GetCurrent().User,
+            PipeAccessRights.ReadWrite|PipeAccessRights.Synchronize|PipeAccessRights.CreateNewInstance,AccessControlType.Allow));
+        security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid,null),PipeAccessRights.FullControl,AccessControlType.Deny));
+        return security;
+    }
+    NamedPipeServerStream Create(){
+        return new NamedPipeServerStream(pipe,PipeDirection.InOut,NamedPipeServerStream.MaxAllowedServerInstances,
+            PipeTransmissionMode.Byte,PipeOptions.None,65536,65536,Security());
+    }
+    void Listen(){
+        NamedPipeServerStream waiting=null;
+        try{
+            waiting=Create();
+            while(!done){
+                try{waiting.WaitForConnection();}
+                catch(IOException){var broken=waiting;waiting=Create();broken.Dispose();continue;}  // the client left before it was accepted
+                if(done)break;
+                // A fresh instance listens before the connected one can close, so the name never lapses.
+                var connected=waiting;waiting=null;
+                long ticket=accepted++;
+                try{waiting=Create();}
+                finally{new Thread(()=>Serve(connected,ticket)){IsBackground=true,Name="LLM request"}.Start();}
+            }
+        }catch(Exception e){if(!done)problem="無法開啟LLM建議的管道（"+e.GetType().Name+"）。";}
+        finally{if(waiting!=null)waiting.Dispose();}
+    }
+    void Serve(NamedPipeServerStream server,long ticket){
+        using(server){
+            try{
+                string line=null,answer;
+                // Also when the read fails: the turn has to pass to the connections accepted after this one.
+                try{line=ReadLine(server);}
+                finally{answer=InTurn(ticket,line);}
+                if(answer==null)return;
+                var reply=Encoding.UTF8.GetBytes(answer+"\n");
+                server.Write(reply,0,reply.Length);server.Flush();server.WaitForPipeDrain();
+            }catch(IOException){}catch(ObjectDisposedException){}
+        }
+    }
+    // How long a message waits for the connections accepted before it; shorter than the game's own wait for an answer.
+    internal int TurnMs=2000;
+    readonly object order=new object();
+    long accepted,turn;
+    // Handles line (null: the connection sent none) once every connection accepted earlier has had its turn, and gives
+    // the answer. The game sends one message at a time, so the order of acceptance is the order it sent them. A second
+    // connection of the same game overlaps the first only after the game stopped waiting for an answer; served as they
+    // come, its end event could then reach the advice window before the board sent ahead of it. A connection still
+    // without its line after TurnMs is passed over, so one that never sends a line holds nobody up. A line it sends
+    // after that is refused: handled then, it would come behind the messages sent after it, and a board of the previous
+    // duel would close the next duel's conversation (AdvisorHub.Follow). The game holds one connection at a time, so
+    // none of its messages is ever passed over.
+    string InTurn(long ticket,string line){
+        lock(order){
+            var waited=Stopwatch.StartNew();
+            int left;
+            while(turn<ticket && (left=TurnMs-(int)waited.ElapsedMilliseconds)>0)Monitor.Wait(order,left);
+            if(turn>ticket)return line==null?null:Refuse("這則訊息晚於之後的訊息送達，未處理。");
+            // Handled inside the lock: a connection that gives up its wait meanwhile cannot hand its own message to the
+            // sink first. Handle only posts to the advice window's thread, so the lock is held briefly.
+            turn=ticket+1;
+            try{return line==null?null:Handle(line);}
+            finally{Monitor.PulseAll(order);}
+        }
+    }
+    // One request line; "" when it runs past MaxRequestBytes, the chunk holding its end included.
+    internal static string ReadLine(Stream s){
+        var bytes=new MemoryStream();var chunk=new byte[8192];
+        while(true){
+            int n=s.Read(chunk,0,chunk.Length);if(n<=0)break;
+            int end=Array.IndexOf(chunk,(byte)'\n',0,n);
+            bytes.Write(chunk,0,end<0?n:end);
+            if(bytes.Length>MaxRequestBytes)return "";
+            if(end>=0)break;
+        }
+        return bytes.Length==0?null:Encoding.UTF8.GetString(bytes.ToArray());
+    }
+    public string Handle(string line){
+        try{
+            Dictionary<string,object> m=null;
+            try{m=new JavaScriptSerializer{MaxJsonLength=MaxRequestBytes*2}.DeserializeObject(line) as Dictionary<string,object>;}
+            catch(ArgumentException){}catch(InvalidOperationException){}
+            string type=LlmJson.Str(m,"type");
+            if(type=="advisor-snapshot"){
+                var snapshot=AdvisorSnapshot.From(m);
+                if(snapshot==null)return Refuse("局面資料格式不正確。");
+                sink.Snapshot(snapshot);
+            }else if(type=="advisor-event"){
+                object pid=LlmJson.Get(m,"pid");string duel=LlmJson.Get(m,"duel") as string,name=LlmJson.Str(m,"event");
+                if(!(pid is int) || (int)pid<=0 || !AdvisorSnapshot.ValidDuel(duel) || Array.IndexOf(Events,name)<0)return Refuse("事件格式不正確。");
+                sink.Event((int)pid,duel,name);
+            }else return Refuse("不支援的訊息。");
+            return LlmJson.Write(new Dictionary<string,object>{{"ok",true}});
+        }catch(Exception e){
+            return Refuse("LLM建議的管道發生錯誤（"+e.GetType().Name+"）。");
+        }
+    }
+    static string Refuse(string error){return LlmJson.Write(new Dictionary<string,object>{{"ok",false},{"error",error}});}
+    public void Dispose(){
+        if(done)return;done=true;
+        if(listener==null)return;
+        // A throwaway connection wakes the listener blocked in WaitForConnection.
+        try{using(var wake=new NamedPipeClientStream(".",pipe,PipeDirection.InOut)){wake.Connect(500);}}catch(Exception){}
+    }
+}
+
+static class LlmJson {
+    public static object Get(Dictionary<string,object> d,string key){object v;return d!=null && d.TryGetValue(key,out v)?v:null;}
+    public static string Str(Dictionary<string,object> d,string key){return Get(d,key) as string??"";}
+    public static Dictionary<string,object> Obj(Dictionary<string,object> d,string key){return Get(d,key) as Dictionary<string,object>??new Dictionary<string,object>();}
+    public static IEnumerable<Dictionary<string,object>> Items(Dictionary<string,object> d,string key){
+        var list=Get(d,key) as IEnumerable;
+        return list==null || list is string?Enumerable.Empty<Dictionary<string,object>>():list.OfType<Dictionary<string,object>>();
+    }
+    public static int Count(Dictionary<string,object> d,string key){var list=Get(d,key) as ICollection;return list==null?-1:list.Count;}
+    public static Dictionary<string,object> Parse(string json){
+        try{return new JavaScriptSerializer{MaxJsonLength=int.MaxValue}.DeserializeObject(json) as Dictionary<string,object>??new Dictionary<string,object>();}
+        catch(ArgumentException){return new Dictionary<string,object>();}catch(InvalidOperationException){return new Dictionary<string,object>();}
+    }
+    public static string Write(object value){return new JavaScriptSerializer{MaxJsonLength=int.MaxValue}.Serialize(value);}
+    public static Dictionary<string,object> O(params object[] pairs){
+        var d=new Dictionary<string,object>();for(int i=0;i+1<pairs.Length;i+=2)d[(string)pairs[i]]=pairs[i+1];return d;
+    }
+}
+
+// The provider calls. Each has a pure body builder and reply parser (covered by tests/Checks.cs) around one HTTPS POST.
+static class LlmProviders {
+    public const string AnthropicVersion="2026-10-21", AnthropicFallbackBeta="server-side-fallback-2026-07-01";
+    public static bool ValidModel(string model){return model!=null && Regex.IsMatch(model,@"^[A-Za-z0-9._:-]{1,80}$");}
+    public static bool ValidKey(string key){return key!=null && Regex.IsMatch(key,@"^[\x21-\x7E]{8,512}$");}
+    public static LlmAsk For(LlmSettings settings){
+        var route=LlmRoutes.Find(settings.Route);
+        if(route==null)throw new LlmException("尚未設定LLM建議。請在YGO-LAN啟動器按「LLM建議設定」選擇接入方式。",true);
+        return For(route.Id,settings.Model(route.Id),route.NeedsKey?settings.Key(route.Id):null,Path.GetDirectoryName(settings.FilePath),
+            settings.Effort(route.Id));
+    }
+    // profile: the folder holding llm.json and chatgpt.json, needed only by the ChatGPT route. effort: the thinking level
+    // on a route that offers a choice (LlmRoute.Efforts); fixed into the answerer, so it holds for the whole duel.
+    // account: on the ChatGPT route, the account to answer with; null for the one in use (the settings dialog's test).
+    public static LlmAsk For(string route,string model,string key,string profile=null,string effort=null,string account=null){
+        if(!ValidModel(model))throw new LlmException("模型名稱格式不正確，請在「LLM建議設定」修正。",true);
+        if(route=="claude-code"){
+            string level=LlmClaudeCode.Effort(effort);
+            return (system,prompt,timeout)=>LlmClaudeCode.Ask(model,level,system,prompt,timeout);
+        }
+        if(route==LlmAntigravity.Route)return (system,prompt,timeout)=>LlmAntigravity.Ask(model,system,prompt,timeout);
+        if(route==LlmChatGpt.Route){
+            if(string.IsNullOrEmpty(profile))throw new LlmException("找不到ChatGPT登入資料的位置。",true);
+            return (system,prompt,timeout)=>LlmChatGpt.Ask(profile,model,system,prompt,timeout,account);
+        }
+        if(!ValidKey(key))throw new LlmException("尚未儲存可用的API key，請在「LLM建議設定」輸入。",true);
+        string apiLevel=LlmRoutes.ApiEffort(effort),unsupported=EffortProblem(route,model,apiLevel);
+        if(unsupported!=null)throw new LlmException(unsupported,true);
+        if(route=="anthropic")return Scrubbed(key,(system,prompt,timeout)=>AnthropicReply(Post("https://api.anthropic.com/v1/messages",AnthropicHeaders(key,model),AnthropicBody(model,system,prompt,apiLevel),timeout),key));
+        if(route=="openai")return Scrubbed(key,(system,prompt,timeout)=>OpenAIReply(Post("https://api.openai.com/v1/responses",
+            new Dictionary<string,string>{{"Authorization","Bearer "+key}},OpenAIBody(model,system,prompt,apiLevel),timeout),key));
+        if(route=="gemini")return Scrubbed(key,(system,prompt,timeout)=>GeminiReply(Post("https://generativelanguage.googleapis.com/v1beta/interactions",
+            new Dictionary<string,string>{{"x-goog-api-key",key}},GeminiBody(model,system,prompt,apiLevel),timeout),key));
+        throw new LlmException("不支援的接入方式。",true);
+    }
+    // The Gemini models whose thinking stops at high; xhigh exists on gemini-4-hydrogen and gemini-4-neon (Interactions
+    // API docs, read 2026-12-11). What the API answers to xhigh on the others is not documented, so the launcher turns
+    // the pair down itself, when the settings are saved or tested and when a duel starts. A model id the player typed
+    // that is not listed here goes to the API as it is. Null: nothing known against the pair.
+    static readonly string[] GeminiHighOnly={"gemini-4-carbon","gemini-4-argon","gemini-3.8-flash"};
+    public static string EffortProblem(string route,string model,string effort){
+        if(route=="gemini" && effort=="xhigh" && Array.IndexOf(GeminiHighOnly,model)>=0)
+            return model+"的思考程度最高是high。請在「LLM建議設定」改選high，或改用gemini-4-hydrogen、gemini-4-neon。";
+        return null;
+    }
+    // Error text is shown in the advice window and may be kept in a transcript; a key a provider echoes back (whole or
+    // masked) is cut out.
+    public static LlmAsk Scrubbed(string key,LlmAsk ask){
+        return (system,prompt,timeout)=>{
+            try{return ask(system,prompt,timeout);}
+            catch(LlmException e){
+                string clean=Scrub(e.Message,key);
+                if(clean==e.Message)throw;
+                throw new LlmException(clean,e.Fatal,e.Refused);
+            }
+        };
+    }
+    static string Scrub(string text,string key){
+        if(!string.IsNullOrEmpty(key))text=text.Replace(key,"[API key]");
+        return Regex.Replace(text,@"(sk-|AIza)\S*","[API key]");
+    }
+
+    // What the player reads when a model's safety check stopped an answer: it says that nothing is wrong with the
+    // setup, since an ordinary question about a duel is stopped now and then. The category is the service's own word
+    // for the kind of stop (Anthropic: reasoning_extraction, cyber...; OpenAI and Gemini: an error code), shown only
+    // when it is a plain identifier.
+    public static string RefusalText(string service,string category){
+        bool plain=Regex.IsMatch(category??"",@"^[A-Za-z0-9_ -]{1,40}$");
+        return service+"的安全機制中止了這次回覆"+(plain?"（類別："+category+"）":"")+"。設定沒有問題，一般的提問偶爾也會被中止。";
+    }
+    // The model itself declined in place of an answer (OpenAI: a refusal part); its own words follow, shortened.
+    public static string DeclinedText(string service,string words){
+        words=Regex.Replace(words??"",@"\s+"," ").Trim();
+        return service+"的模型沒有回答這個問題"+(words.Length==0?"":"，它的說明："+(words.Length>200?words.Substring(0,200)+"…":words))+"。設定沒有問題。";
+    }
+    // Where the launcher does not ask again by itself: the services say to change the input before another try.
+    public const string Rephrase="可以換個問法再問一次。";
+    // OpenAI's codes for a request its policy checks turned down (Responses API and the ChatGPT route alike); final for
+    // that input, and under some HTTP statuses they would otherwise read as a problem with the key or the sign-in.
+    public static bool OpenAIPolicyCode(string code){
+        return code=="invalid_prompt" || code=="bio_policy" || code=="misalignment_policy_violation";
+    }
+    // The first refusal part of a Responses API response object, or null: the model's own words for declining.
+    public static string RefusalPart(Dictionary<string,object> response){
+        return LlmJson.Items(response,"output").Where(o=>LlmJson.Str(o,"type")=="message")
+            .SelectMany(o=>LlmJson.Items(o,"content")).Where(c=>LlmJson.Str(c,"type")=="refusal").Select(c=>LlmJson.Str(c,"refusal")).FirstOrDefault();
+    }
+
+    // Anthropic Messages API. The system block (rules, deck list, card texts) is identical for a whole duel, so it is
+    // cached. The thinking level is output_config.effort (medium, high or xhigh; the offered models take all three),
+    // with no thinking field. No sampling knobs. The request never carries speed: fast mode is asked for per request by
+    // that field, so leaving it out keeps the standard speed (the player's decision, 2026-12-11; docs read that day).
+    // Server-side fallback exists for Claude Opus 5 / 5.5, the Fable 5 family and Sonnet 5.5; not for Haiku 5.5.
+    static bool AnthropicFallback(string model){
+        return model.StartsWith("claude-opus-5",StringComparison.Ordinal) || model.StartsWith("claude-fable-5",StringComparison.Ordinal) || model=="claude-sonnet-5-5";
+    }
+    public static Dictionary<string,string> AnthropicHeaders(string key,string model){
+        var h=new Dictionary<string,string>{{"x-api-key",key},{"anthropic-version",AnthropicVersion}};
+        if(AnthropicFallback(model))h["anthropic-beta"]=AnthropicFallbackBeta;
+        return h;
+    }
+    public const int MaxOutputTokens=128000;
+    public static string AnthropicBody(string model,string system,string prompt,string effort=LlmRoutes.DefaultApiEffort){
+        // max_tokens is required here (Messages API reference, read 2026-12-09); the player asked for no limit, so it is the
+        // output maximum of the offered models (128K for Opus 5.5, Sonnet 5.5 and Haiku 5.5; the claude-api models table,
+        // 2026-12-09). A typed model with a smaller maximum gets the API's error.
+        var body=LlmJson.O("model",model,"max_tokens",MaxOutputTokens,
+            "system",new object[]{LlmJson.O("type","text","text",system,"cache_control",LlmJson.O("type","ephemeral"))},
+            "messages",new object[]{LlmJson.O("role","user","content",prompt)},
+            "output_config",LlmJson.O("effort",effort));
+        // On a policy decline the API re-runs the request on a fallback model it picks (the "default" form).
+        if(AnthropicFallback(model))body["fallbacks"]="default";
+        return LlmJson.Write(body);
+    }
+    // key (here and in the other two reply parsers): the request's key, for HttpError.
+    public static string AnthropicReply(HttpReply r,string key=null){
+        var data=LlmJson.Parse(r.Body);
+        if(r.Status!=200)throw HttpError("Claude API",r.Status,LlmJson.Str(LlmJson.Obj(data,"error"),"message"),false,key);
+        string stop=LlmJson.Str(data,"stop_reason");
+        // stop_details names the kind of stop; its category can be null. Where the request carried fallbacks, the
+        // fallback model has been tried by the time a refusal arrives here.
+        if(stop=="refusal")throw new LlmException(RefusalText("Claude",LlmJson.Str(LlmJson.Obj(data,"stop_details"),"category")),false,true);
+        string text=string.Concat(LlmJson.Items(data,"content").Where(b=>LlmJson.Str(b,"type")=="text").Select(b=>LlmJson.Str(b,"text")));
+        if(stop=="max_tokens")throw new LlmException("Claude的回覆超過長度上限。",false);
+        if(text.Length==0)throw new LlmException("Claude沒有回覆文字。",false);
+        return text;
+    }
+
+    // OpenAI Responses API: rules as a developer message, then the question; store off. Caching is automatic. No output
+    // token limit (the player's decision, 2026-12-09). The thinking level is reasoning.effort. service_tier is always
+    // "default", the standard processing: left out, the request runs at whatever the key's project is set to, which
+    // can be its faster, dearer tier (the player's decision, 2026-12-11: never a fast mode; docs read that day). A
+    // project that does not allow the field answers HTTP 400 naming it, which the player is shown.
+    public static string OpenAIBody(string model,string system,string prompt,string effort=LlmRoutes.DefaultApiEffort){
+        return LlmJson.Write(LlmJson.O("model",model,
+            "input",new object[]{LlmJson.O("role","developer","content",system),LlmJson.O("role","user","content",prompt)},
+            "reasoning",LlmJson.O("effort",effort),"service_tier","default","store",false));
+    }
+    public static string OpenAIReply(HttpReply r,string key=null){
+        var data=LlmJson.Parse(r.Body);
+        if(r.Status!=200){
+            var error=LlmJson.Obj(data,"error");string code=LlmJson.Str(error,"code");
+            if(OpenAIPolicyCode(code))throw new LlmException(RefusalText("OpenAI",code)+Rephrase,false);
+            throw HttpError("OpenAI API",r.Status,LlmJson.Str(error,"message"),code=="insufficient_quota",key);
+        }
+        if(LlmJson.Str(data,"status")=="incomplete"){
+            string reason=LlmJson.Str(LlmJson.Obj(data,"incomplete_details"),"reason");
+            if(reason=="content_filter")throw new LlmException(RefusalText("OpenAI",reason)+Rephrase,false);
+            throw new LlmException("OpenAI的回覆未完成（"+reason+"）。",false);
+        }
+        string text=OutputText(data);
+        if(text.Length==0){
+            string declined=RefusalPart(data);
+            // The model's words pass the key scrub before the launcher's sentences follow them: its pattern runs to the
+            // next whitespace, and those sentences come after the words without any.
+            if(declined!=null)throw new LlmException(DeclinedText("OpenAI",Scrub(declined,key))+Rephrase,false);
+            throw new LlmException("OpenAI沒有回覆文字。",false);
+        }
+        return text;
+    }
+    // The text of a Responses API response object: the output_text parts of its message items.
+    public static string OutputText(Dictionary<string,object> response){
+        return string.Concat(LlmJson.Items(response,"output").Where(o=>LlmJson.Str(o,"type")=="message")
+            .SelectMany(o=>LlmJson.Items(o,"content")).Where(c=>LlmJson.Str(c,"type")=="output_text").Select(c=>LlmJson.Str(c,"text")));
+    }
+
+    // Gemini Interactions API (generateContent is labelled legacy in the docs); stateless with store off. No output token
+    // limit (the player's decision, 2026-12-09). The thinking level is generation_config.thinking_level (EffortProblem
+    // has the models that stop at high). The request never carries service_tier: left out, it runs at the standard
+    // tier (docs read 2026-12-11).
+    public static string GeminiBody(string model,string system,string prompt,string effort=LlmRoutes.DefaultApiEffort){
+        return LlmJson.Write(LlmJson.O("model",model,"system_instruction",system,"input",prompt,
+            "generation_config",LlmJson.O("thinking_level",effort),"store",false));
+    }
+    // The Interactions API's error codes for a request or an answer its content checks turned down (its error object
+    // carries a snake_case code). The other 400 codes (invalid_request, failed_precondition...) are not among them.
+    static readonly string[] GeminiBlockCodes={"safety","jailbreak","prohibited_content","blocklist","recitation","language","spii","content_blocked"};
+    public static string GeminiReply(HttpReply r,string key=null){
+        var data=LlmJson.Parse(r.Body);
+        if(r.Status!=200){
+            var error=LlmJson.Obj(data,"error");string code=LlmJson.Str(error,"code");
+            if(Array.IndexOf(GeminiBlockCodes,code)>=0)throw new LlmException(RefusalText("Gemini",code)+Rephrase,false);
+            throw HttpError("Gemini API",r.Status,LlmJson.Str(error,"message"),false,key);
+        }
+        string status=LlmJson.Str(data,"status");
+        if(status.Length>0 && status!="completed")throw new LlmException("Gemini的回覆未完成（"+status+"）。",false);
+        var last=LlmJson.Items(data,"steps").LastOrDefault(s=>LlmJson.Str(s,"type")=="model_output");
+        string text=last==null?"":string.Concat(LlmJson.Items(last,"content").Where(c=>LlmJson.Str(c,"type")=="text").Select(c=>LlmJson.Str(c,"text")));
+        if(text.Length==0)throw new LlmException("Gemini沒有回覆文字。",false);
+        return text;
+    }
+
+    // The provider's detail is shortened for the advice window. The key is cut out of it first: a key the shortening
+    // splits could no longer be matched, and a piece of one without a known prefix would stay in the message.
+    static LlmException HttpError(string service,int status,string detail,bool quota,string key){
+        detail=Scrub(detail??"",key);
+        string d=detail.Length==0?"":"："+(detail.Length>160?detail.Substring(0,160)+"…":detail);
+        if(status==401 || status==403)return new LlmException(service+"拒絕這個API key（HTTP "+status+"）"+d,true);
+        if(status==404)return new LlmException(service+"找不到指定的模型（HTTP 404）"+d,true);
+        if(status==400)return new LlmException(service+"不接受這個請求（HTTP 400）"+d,true);
+        if(status==429)return new LlmException(service+(quota?"的額度已用完":"已達速率上限")+"（HTTP 429）"+d,quota);
+        return new LlmException(service+"暫時無法使用（HTTP "+status+"）"+d,false);
+    }
+
+    public sealed class HttpReply {public int Status; public string Body;}
+    static HttpReply Post(string url,Dictionary<string,string> headers,string body,int timeoutMs){
+        return Send("POST",url,headers,"application/json","application/json",body,timeoutMs);
+    }
+    public static HttpReply Send(string method,string url,Dictionary<string,string> headers,string contentType,string accept,string body,int timeoutMs){
+        return Send(method,url,headers,contentType,accept,body,timeoutMs,ReadAll);
+    }
+    // Every reply these services send for one question, an event stream included, is far smaller than this; a reply
+    // that runs past it is cut off instead of filling the launcher's memory before the time limit ends it.
+    public const int MaxReplyChars=4<<20;
+    public static LlmException TooLong(){return new LlmException("模型服務的回覆超過大小上限，已中止。",false);}
+    public static string ReadAll(TextReader reader){
+        var text=new StringBuilder();var buffer=new char[8192];int n;
+        while((n=reader.Read(buffer,0,buffer.Length))>0){
+            text.Append(buffer,0,n);
+            if(text.Length>MaxReplyChars)throw TooLong();
+        }
+        return text.ToString();
+    }
+    // One HTTPS call bounded as a whole by timeoutMs; read takes the response text (all of it, or an event stream up to
+    // the event that ends it). Any failure to get a status and body is a non-fatal LlmException.
+    public static HttpReply Send(string method,string url,Dictionary<string,string> headers,string contentType,string accept,string body,int timeoutMs,Func<TextReader,string> read){
+        var request=(HttpWebRequest)WebRequest.Create(url);
+        request.Method=method;request.Accept=accept;
+        request.Timeout=timeoutMs;request.ReadWriteTimeout=timeoutMs;request.ServicePoint.Expect100Continue=false;
+        request.AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate;
+        // A followed redirect would send the request again, with our headers (an API key in x-api-key or x-goog-api-key)
+        // and possibly the body, to whatever address it names. Only a bare GET, which carries nothing of ours, follows one;
+        // any other call gets the 3xx as its reply.
+        request.AllowAutoRedirect=body==null && (headers==null || headers.Count==0);
+        if(headers!=null)foreach(var h in headers)request.Headers[h.Key]=h.Value;
+        var clock=Stopwatch.StartNew();
+        // Timeout and ReadWriteTimeout bound single operations, not the whole call; the timer bounds the whole call, and
+        // a question that is cancelled (LlmCall) ends it the same way.
+        using(new Timer(_=>{try{request.Abort();}catch(Exception){}},null,timeoutMs,Timeout.Infinite))
+        using(LlmCall.Token.Register(()=>{try{request.Abort();}catch(Exception){}})){
+            try{
+                HttpWebResponse response;
+                try{
+                    if(body!=null){
+                        request.ContentType=contentType;
+                        var bytes=Encoding.UTF8.GetBytes(body);
+                        using(var s=request.GetRequestStream())s.Write(bytes,0,bytes.Length);
+                    }
+                    response=(HttpWebResponse)request.GetResponse();
+                }catch(WebException e){
+                    response=e.Response as HttpWebResponse;
+                    if(response==null)throw Failure(e);
+                }
+                using(response)using(var reader=new StreamReader(response.GetResponseStream(),Encoding.UTF8))
+                    return new HttpReply{Status=(int)response.StatusCode,Body=read(reader)};
+            }
+            // Failures while the body is being read, an abort by the timer included.
+            catch(WebException e){throw Failure(e);}
+            catch(IOException){throw Broken(clock,timeoutMs);}
+            catch(ObjectDisposedException){throw Broken(clock,timeoutMs);}
+        }
+    }
+    // Both run on the calling thread, so a call ended by a cancelled question is told apart from a timeout.
+    static LlmException Failure(WebException e){
+        if(LlmCall.Cancelled)return LlmCall.Stopped();
+        if(e.Status==WebExceptionStatus.RequestCanceled || e.Status==WebExceptionStatus.Timeout)return new LlmException("等待模型回覆逾時。",false);
+        return new LlmException("無法連線到模型服務（"+e.Status+"）。",false);
+    }
+    static LlmException Broken(Stopwatch clock,int timeoutMs){
+        if(LlmCall.Cancelled)return LlmCall.Stopped();
+        return new LlmException(clock.ElapsedMilliseconds>=timeoutMs-100?"等待模型回覆逾時。":"與模型服務的連線在回覆途中中斷。",false);
+    }
+}
+
+// The player's own Claude Code, run once per question. Verified with Claude Code 2.1.336 against a local capture
+// endpoint, on 2026-12-08 with the then fixed --effort low (haiku, sonnet and opus) and on 2026-12-09 at medium and high
+// (opus only): with these switches the model request carries no tools and no MCP servers. (The real calls of 2026-12-08
+// ran from a shell with another program's settings in its environment, so they do not show a player's setup.)
+// Each run is checked again at runtime: the stream-json init record must list no tools and no MCP servers, and the
+// answer must take one turn (or two, the second being Claude Code's own single retry after a safety stop; see Reply),
+// or the reply is refused. The thinking level is not among the fixed switches: it is the
+// player's choice (Efforts), passed as --effort.
+static class LlmClaudeCode {
+    static readonly string[] Switches={"-p","--safe-mode","--no-session-persistence","--tools","","--strict-mcp-config",
+        "--disable-slash-commands","--setting-sources","","--restricted","--permission-prompts","none",
+        "--output-format","stream-json","--verbose"};
+    // The thinking levels a player can choose, the default first. Medium by default, no low, and every level above it
+    // (decided 2026-12-09; every level waits AdvisorHub.TimeoutMs). Opus 5.5, Sonnet 5.5 and Haiku 5.5 take all of them and
+    // default to medium themselves; Claude Code lowers a level a model lacks to the highest one it has, and an
+    // organization's maxEffortLevel can cap it (code.claude.com/docs/en/model-config, read 2026-12-09). In replays of one
+    // advice question that day, Opus 5.5 thought in 1 of 3 runs at low and in 4 of 4 at medium, and skipped thinking once
+    // on a short follow-up at medium. Xhigh was not measured, and the one max run gave no answer within 600 seconds.
+    public const string DefaultEffort="medium";
+    public static readonly string[] Efforts={DefaultEffort,"high","xhigh","max"};
+    public static string Effort(string effort){return Array.IndexOf(Efforts,effort)>=0?effort:DefaultEffort;}
+    // On the wait: 20 minutes is inferred as enough for Opus 5.5's 128,000 output tokens at the pace of the one max run
+    // (about 66,550 thinking tokens in its 600 seconds). Claude Code's own API_TIMEOUT_MS bounds only the wait for response
+    // headers, not a streaming answer (code.claude.com/docs/en/env-vars, read 2026-12-09), so it does not end a run sooner.
+    // Settings Claude Code ranks above its command line: CLAUDE_CODE_EFFORT_LEVEL comes before --effort
+    // (code.claude.com/docs/en/model-config, read 2026-12-09), so a variable in the player's environment would replace
+    // the chosen level without a trace in the stream. It is kept from the child.
+    static readonly string[] Overrides={"CLAUDE_CODE_EFFORT_LEVEL"};
+    // Credentials Claude Code ranks above the subscription login (code.claude.com/docs/en/authentication, read
+    // 2026-12-09): with -p an ANTHROPIC_API_KEY in the environment is always used, so this route would bill the key
+    // instead of the subscription it is named for. They are kept from the child; CLAUDE_CODE_OAUTH_TOKEN stays, as it
+    // is a subscription token too.
+    static readonly string[] OtherCredentials={"ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","ANTHROPIC_PROFILE",
+        "ANTHROPIC_FEDERATION_RULE_ID","ANTHROPIC_ORGANIZATION_ID","ANTHROPIC_WORKSPACE_ID"};
+    // Variables that send Claude Code's requests somewhere other than Anthropic's own API, or add headers to them
+    // (code.claude.com/docs/en/env-vars, read 2026-12-11). A player who set one for another tool would have the
+    // subscription login and the duel go to that address, so they are kept from the child too (decided 2026-12-11).
+    // Proxy and certificate variables stay: without them a player behind a proxy could not reach Anthropic at all.
+    static readonly string[] Routing={"ANTHROPIC_BASE_URL","ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_MANTLE","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS","CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"};
+    public static string Find(){return Which("claude.exe",Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@".local\bin"));}
+    // The first PATH folder holding the program, else the folder its official installer uses.
+    public static string Which(string program,string installDir){
+        var dirs=(Environment.GetEnvironmentVariable("PATH")??"").Split(';').Select(d=>d.Trim().Trim('"')).Where(d=>d.Length>0).ToList();
+        dirs.Add(installDir);
+        foreach(var d in dirs){
+            try{string exe=Path.Combine(d,program);if(File.Exists(exe))return exe;}catch(ArgumentException){}
+        }
+        return null;
+    }
+    public static string Arguments(string model,string systemFile,string effort=DefaultEffort){
+        return string.Join(" ",Switches.Concat(new[]{"--effort",Effort(effort),"--model",model,"--system-prompt-file",systemFile}).Select(Quote));
+    }
+    public static ProcessStartInfo StartInfo(string exe,string model,string systemFile,string work,string effort=DefaultEffort){
+        var info=new ProcessStartInfo(exe,Arguments(model,systemFile,effort)){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=work,
+            RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
+            StandardOutputEncoding=new UTF8Encoding(false),StandardErrorEncoding=new UTF8Encoding(false)};
+        foreach(var name in OtherCredentials.Concat(Routing).Concat(Overrides))info.EnvironmentVariables.Remove(name);
+        // Fast mode is never used (decided 2026-12-11); this switch is Claude Code's own (same page).
+        info.EnvironmentVariables["CLAUDE_CODE_DISABLE_FAST_MODE"]="1";
+        return info;
+    }
+    public static string Ask(string model,string effort,string system,string prompt,int timeoutMs){
+        string exe=Find();
+        if(exe==null)throw new LlmException("找不到Claude Code（claude.exe）。請以官方安裝方式安裝Claude Code並先登入一次。",true);
+        // An empty working folder holding only this question's system text; the deck and situation never go on argv.
+        string work=Path.Combine(Path.GetTempPath(),"YGO-LAN-LLM");Directory.CreateDirectory(work);
+        string systemFile=Path.Combine(work,"system-"+Guid.NewGuid().ToString("N")+".txt");
+        try{
+            File.WriteAllText(systemFile,system,new UTF8Encoding(false));
+            using(var p=Process.Start(StartInfo(exe,model,systemFile,work,effort))){
+                string stdout,stderr;
+                bool exited=Finish(p,prompt,timeoutMs,out stdout,out stderr);
+                if(LlmCall.Cancelled)throw LlmCall.Stopped();
+                if(!exited)
+                    throw new LlmException("等待Claude Code回覆逾時。"+(Effort(effort)==DefaultEffort?"":"思考程度越高越慢，可在「LLM建議設定」調低（下一局生效）。"),false);
+                return Reply(stdout,stderr);
+            }
+        }finally{try{File.Delete(systemFile);}catch(IOException){}catch(UnauthorizedAccessException){}}
+    }
+    // Runs a started child to its end and collects its output. The input goes in on another thread: a child that never
+    // reads it would otherwise block the write (an input larger than the pipe's buffer) and the wait would never start.
+    // False when the child is still running at timeoutMs; it is then ended with its own child processes. A question
+    // that is cancelled (LlmCall) ends them at once, and the wait returns as for a child that exited by itself.
+    public static bool Finish(Process p,string input,int timeoutMs,out string stdout,out string stderr){
+        Task<string> output=p.StandardOutput.ReadToEndAsync(), errors=p.StandardError.ReadToEndAsync();
+        var bytes=Encoding.UTF8.GetBytes(input);
+        // Every failure here ends in a missing or refused reply anyway; caught so the task never faults unobserved.
+        var feed=Task.Run(()=>{try{p.StandardInput.BaseStream.Write(bytes,0,bytes.Length);p.StandardInput.Close();}catch(Exception){}});
+        int pid=p.Id;bool exited;
+        // Dropped as soon as the wait ends, so a cancel that comes later cannot end another process that got this id.
+        using(LlmCall.Token.Register(()=>KillTree(pid)))exited=p.WaitForExit(timeoutMs);
+        if(!exited)KillTree(pid);
+        Task.WaitAll(new Task[]{feed,output,errors},5000);
+        stdout=output.Status==TaskStatus.RanToCompletion?output.Result:"";
+        stderr=errors.Status==TaskStatus.RanToCompletion?errors.Result:"";
+        return exited;
+    }
+    // One turn, or two when the second is Claude Code's own retry after its safety classifier stopped the first (decided
+    // 2026-12-09, after a replayed follow-up question was stopped once and answered cleanly on the retry): the result
+    // counts exactly one safety stop, the stream's only user message is that retry (isSynthetic and refusal_retry), and
+    // no turn used a tool. The result is then the retry's answer; the stopped text is not part of it.
+    //
+    // A run whose result stops on a refusal was stopped by the model's safety check, on its retry too where Claude Code
+    // made one (met 2026-12-09: is_error with stop_reason "refusal"; the kind of stop is in the assistant message's
+    // stop_details). It is reported as refused, in the launcher's own words, so that the advice hub can ask once more.
+    public static string Reply(string stdout,string stderr){
+        bool started=false;string result=null,stop="",category="";bool failed=false;int turns=-1,stops=-1,retries=0,others=0,toolUses=0;
+        foreach(var raw in stdout.Split('\n')){
+            string line=raw.Trim();if(line.Length==0 || line[0]!='{')continue;
+            var d=LlmJson.Parse(line);string type=LlmJson.Str(d,"type");
+            if(type=="system" && LlmJson.Str(d,"subtype")=="init"){
+                if(LlmJson.Count(d,"tools")!=0 || LlmJson.Count(d,"mcp_servers")!=0)
+                    throw new LlmException("這台電腦上的Claude Code仍向模型開放工具，為了防止作弊已拒絕使用。請更新Claude Code或改用其他接入方式。",true);
+                started=true;
+            }else if(type=="user"){
+                if(Equals(LlmJson.Get(d,"isSynthetic"),true) && Equals(LlmJson.Get(d,"refusal_retry"),true))retries++;else others++;
+            }else if(type=="assistant"){
+                var message=LlmJson.Obj(d,"message");
+                toolUses+=LlmJson.Items(message,"content").Count(b=>LlmJson.Str(b,"type").EndsWith("tool_use",StringComparison.Ordinal));
+                string kind=LlmJson.Str(LlmJson.Obj(message,"stop_details"),"category");
+                if(kind.Length>0)category=kind;
+            }else if(type=="result" && started){
+                result=LlmJson.Str(d,"result");failed=Equals(LlmJson.Get(d,"is_error"),true);stop=LlmJson.Str(d,"stop_reason");
+                object n=LlmJson.Get(d,"num_turns");turns=n is int?(int)n:-1;
+                object s=LlmJson.Get(d,"safety_stops");stops=s is int?(int)s:-1;
+            }
+        }
+        if(!started)throw new LlmException("Claude Code沒有正常啟動"+Detail(stderr)+"。請確認已安裝最新版並登入。",true);
+        if(result==null)throw new LlmException("Claude Code沒有回覆"+Detail(stderr)+"。",false);
+        if(stop=="refusal")throw new LlmException(LlmProviders.RefusalText("Claude",category),false,true);
+        if(failed){
+            // A login problem in the CLI's own words: "Not logged in · Please run /login", or a subscription session that
+            // ran out ("Failed to authenticate: OAuth session expired and could not be refreshed", met 2026-12-10).
+            bool login=Regex.IsMatch(result,@"(?i)log ?in|authenticat|oauth");
+            // Up to 600 characters: a refusal says what kind it is only after its first sentences (2026-12-09, a
+            // safeguard refusal was cut at 160 characters just before that part).
+            throw new LlmException("Claude Code回報錯誤："+(result.Length>600?result.Substring(0,600)+"…":result)+
+                (login?"。這個接入方式只用你登入的Claude訂閱：請在命令列執行claude登入；只有API key時請改用「Claude API（API key）」。":""),login);
+        }
+        bool single=turns==1 && retries==0, retried=turns==2 && stops==1 && retries==1;
+        if(others>0 || toolUses>0 || !(single || retried))
+            throw new LlmException("Claude Code的回覆不只一個回合，也不是它自己的一次安全重試，已拒絕。",false);
+        return result;
+    }
+    static string Detail(string stderr){
+        var line=(stderr??"").Split('\n').Select(l=>l.Trim()).FirstOrDefault(l=>l.Length>0 && !l.StartsWith("Warning:"));
+        return line==null?"":"（"+(line.Length>120?line.Substring(0,120)+"…":line)+"）";
+    }
+    public static void KillTree(int pid){
+        try{
+            using(var kill=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"taskkill.exe"),"/T /F /PID "+pid){UseShellExecute=false,CreateNoWindow=true}))
+                kill.WaitForExit(5000);
+        }catch(Exception){}
+    }
+    // Windows command-line quoting for one argument (CommandLineToArgvW rules).
+    public static string Quote(string a){
+        if(a.Length>0 && a.IndexOfAny(new[]{' ','\t','"'})<0)return a;
+        var s=new StringBuilder("\"");int slashes=0;
+        foreach(char c in a){
+            if(c=='\\'){slashes++;continue;}
+            s.Append('\\',c=='"'?slashes*2+1:slashes);slashes=0;s.Append(c);
+        }
+        return s.Append('\\',slashes*2).Append('"').ToString();
+    }
+}

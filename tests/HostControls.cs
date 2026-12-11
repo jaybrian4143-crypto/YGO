@@ -66,7 +66,8 @@ static class HostControls {
             string ready=Path.Combine(dir,"fixture-port");
             using(var host=Process.Start(new ProcessStartInfo(Assembly.GetExecutingAssembly().Location,"--host-fixture \""+ready+"\""){UseShellExecute=false,CreateNoWindow=true})){
                 try{
-                    int port=0;Until(()=>File.Exists(ready) && int.TryParse(File.ReadAllText(ready),out port));
+                    // The fixture may still hold the file it is writing: such a read counts as "not ready yet".
+                    int port=0;Until(()=>{try{return File.Exists(ready) && int.TryParse(File.ReadAllText(ready),out port);}catch(IOException){return false;}});
                     Expect(Beacon.PortOpen(IPAddress.Loopback,port),"TCP fixture not ready");
                     using(var beacon=new Beacon(loopback,()=>!host.HasExited,0)){
                         int udp=beacon.BoundPort;

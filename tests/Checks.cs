@@ -315,6 +315,8 @@ static class Checks {
         Expect(AdvisorForm.Within(wh(500,600),area,min)==wh(500,600) && AdvisorForm.Within(wh(1500,900),area,min)==wh(1280,720) &&
                AdvisorForm.Within(wh(500,600),new System.Drawing.Rectangle(0,0,300,200),min)==min,"Advice panel size the player set");
         // The rim: 6 pixels at each edge; a corner's handle reaches 18 pixels along both of its edges; no handle inside.
+        Expect(AdvisorForm.TextSize(10,1)==11 && AdvisorForm.TextSize(AdvisorForm.MaxText,1)==AdvisorForm.MaxText &&
+               AdvisorForm.TextSize(AdvisorForm.MinText,-1)==AdvisorForm.MinText,"Advice panel text size limits");
         Func<int,int,int> grip=(x,y)=>AdvisorForm.Grip(xy(x,y),wh(440,600),6,18);
         Expect(grip(200,300)==0 && grip(6,300)==0 && grip(433,300)==0 && grip(200,6)==0 && grip(200,593)==0,"Advice panel resize handle inside the rim");
         Expect(grip(5,300)==AdvisorForm.HTLEFT && grip(434,300)==AdvisorForm.HTRIGHT && grip(200,0)==AdvisorForm.HTTOP && grip(200,599)==AdvisorForm.HTBOTTOM &&
@@ -628,6 +630,13 @@ static class Checks {
                File.ReadAllText(LlmAntigravity.MarkerPath(agyRoot))=="tool\r\ninvocation\r\n","Antigravity hook script");
         // The launch line, run by cmd.exe from a folder with a space, "&" and CJK text: the message file reaches the program's
         // stdin as written, with no BOM in front, and a model name that cmd would parse is refused.
+        // Every run of the CLI started here has its background updater turned off: that updater opens a console window.
+        // The child compares the one variable itself and answers by exit code: no environment text is read or shown.
+        using(var p=LlmAntigravity.Start("/d /c if \"%"+LlmAntigravity.NoUpdate+"%\"==\"true\" (exit 0) else (exit 3)",dir)){
+            bool ended=p.WaitForExit(10000);
+            if(!ended)LlmClaudeCode.KillTree(p.Id);
+            Expect(ended && p.ExitCode==0,"Antigravity updater not turned off");
+        }
         string launchRoot=Path.Combine(dir,"agy & 測試");
         Directory.CreateDirectory(launchRoot);
         string fakeAgy=Path.Combine(launchRoot,"fake agy.cmd");

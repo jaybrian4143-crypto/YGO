@@ -515,6 +515,9 @@ sealed class AdvisorForm : Form {
     Process game;
     readonly TrackBar fade=new TrackBar{Minimum=MinOpacity,Maximum=100,TickStyle=TickStyle.None,AutoSize=false,Dock=DockStyle.Right,Width=84,
         TabStop=false,SmallChange=5,LargeChange=10};
+    // The size of the text in the conversation and the input box, a point per click.
+    readonly Button smaller=new Button{Text="A-",Dock=DockStyle.Right,Width=32,FlatStyle=FlatStyle.Flat,TabStop=false},
+        larger=new Button{Text="A+",Dock=DockStyle.Right,Width=32,FlatStyle=FlatStyle.Flat,TabStop=false};
     readonly ToolTip tips=new ToolTip();
     bool wasBusy;        // whether a question was out when the state was last shown
     DateTime idleSince;  // when the send button last went from cancelling back to sending
@@ -527,6 +530,9 @@ sealed class AdvisorForm : Form {
     static PointF? lastSpot;
     static Size? lastSize;
     static int lastOpacity=88;  // percent
+    static int lastText=10;     // points
+    internal const int MinText=8,MaxText=22;
+    internal static int TextSize(int now,int step){return Math.Max(MinText,Math.Min(MaxText,now+step));}
     // The rim that resizes is the form's own padding: only there do mouse messages reach the form, not a child control.
     internal const int Band=6,Corner=18,MinOpacity=30;
 
@@ -540,10 +546,15 @@ sealed class AdvisorForm : Form {
         log.BackColor=BackColor;log.ForeColor=ForeColor;
         input.BackColor=Color.FromArgb(36,39,48);input.ForeColor=Color.White;
         status.ForeColor=Color.FromArgb(150,160,175);status.Font=new Font(Font.FontFamily,9);
-        foreach(var b in new[]{close,next,view,send}){b.FlatAppearance.BorderColor=Color.FromArgb(70,76,90);b.BackColor=Color.FromArgb(44,48,60);b.ForeColor=ForeColor;}
+        foreach(var b in new[]{close,next,view,send,smaller,larger}){b.FlatAppearance.BorderColor=Color.FromArgb(70,76,90);b.BackColor=Color.FromArgb(44,48,60);b.ForeColor=ForeColor;}
         var head=new Panel{Dock=DockStyle.Top,Height=34,BackColor=Color.FromArgb(34,37,46)};
-        // Docked from the right: the close button, then the opacity slider; the title takes the rest.
-        head.Controls.Add(title);head.Controls.Add(fade);head.Controls.Add(close);
+        // Docked from the right: the close button, the opacity slider, then the two text size buttons; the title takes
+        // the rest.
+        head.Controls.Add(title);head.Controls.Add(smaller);head.Controls.Add(larger);head.Controls.Add(fade);head.Controls.Add(close);
+        smaller.Click+=(s,e)=>{SetText(TextSize(lastText,-1));ActiveControl=input;};
+        larger.Click+=(s,e)=>{SetText(TextSize(lastText,1));ActiveControl=input;};
+        tips.SetToolTip(smaller,"縮小文字");tips.SetToolTip(larger,"放大文字");
+        SetText(lastText);
         title.AutoEllipsis=true;
         fade.BackColor=head.BackColor;fade.Value=lastOpacity;
         fade.ValueChanged+=(s,e)=>{lastOpacity=fade.Value;Opacity=fade.Value/100.0;};
@@ -579,9 +590,18 @@ sealed class AdvisorForm : Form {
         timer.Tick+=(s,e)=>Follow();
         Append("在對局中按F9開關這個視窗。每次提問都會自動附上目前的公開局面、時間軸與你的牌組；LLM只提供建議，不會操作遊戲。"+
             "每次提問最多等"+AdvisorHub.TimeoutMs/60000+"分鐘，等待中可以按「取消」。"+
-            "視窗可以拖曳移動，拖曳邊緣可調整大小，標題列的滑桿調整不透明度。"+
+            "視窗可以拖曳移動，拖曳邊緣可調整大小，標題列的滑桿調整不透明度，「A-」「A+」調整文字大小。"+
             "同一局不會中途更換接入方式、模型與思考程度；設定的變更最晚從下一局生效。對局結束時，未設定存放資料夾就刪除本局的對話紀錄；設定了資料夾則可繼續問到下一局開始，再存檔。");
         ShowState();
+    }
+    Font textFont;
+    void SetText(int points){
+        lastText=points;
+        // Only the font made here is disposed: before this, the boxes show a font they share with other controls.
+        var old=textFont;
+        log.Font=input.Font=textFont=new Font(Font.FontFamily,points);
+        if(old!=null)old.Dispose();
+        smaller.Enabled=points>MinText;larger.Enabled=points<MaxText;
     }
     protected override bool ShowWithoutActivation{get{return true;}}
     protected override CreateParams CreateParams{get{var p=base.CreateParams;p.ExStyle|=0x80;return p;}}  // WS_EX_TOOLWINDOW: not in Alt+Tab
@@ -589,7 +609,7 @@ sealed class AdvisorForm : Form {
         if(e.KeyCode==Keys.F9){e.Handled=true;Toggle();return;}
         base.OnKeyDown(e);
     }
-    protected override void Dispose(bool disposing){if(disposing){timer.Dispose();tips.Dispose();if(game!=null)game.Dispose();}base.Dispose(disposing);}
+    protected override void Dispose(bool disposing){if(disposing){timer.Dispose();tips.Dispose();if(game!=null)game.Dispose();if(textFont!=null)textFont.Dispose();}base.Dispose(disposing);}
     protected override void WndProc(ref Message m){
         if(m.Msg==WM_NCHITTEST){
             // The rim resizes: the system then runs the resize itself, as for a window with a sizing border.

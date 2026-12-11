@@ -71,11 +71,17 @@ static class LlmAntigravity {
     }
     // All three handles are redirected, as for Claude Code, so the start never depends on the launcher's missing console.
     // cmd itself never reads its stdin (agy reads the message file), so that pipe, preamble and all, is closed at once.
+    // The CLI checks for its own update at most every 15 minutes, in a second process (agy --bg-updater) that it
+    // gives a console window of its own: a black window over the game on the first question (seen 2026-12-11, agy
+    // 1.5.28). This variable, set to exactly "true", turns that check off for the runs started here; the player's own
+    // use of the CLI in a terminal still updates it. Named in Google's CLI troubleshooting page (read 2026-12-11).
+    public const string NoUpdate="AGY_CLI_DISABLE_AUTO_UPDATE";
+    static ProcessStartInfo Quiet(ProcessStartInfo info){info.EnvironmentVariables[NoUpdate]="true";return info;}
     public static Process Start(string commandLine,string root){
-        var p=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"cmd.exe"),commandLine){
+        var p=Process.Start(Quiet(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"cmd.exe"),commandLine){
             UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=root,
             RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
-            StandardOutputEncoding=new UTF8Encoding(false),StandardErrorEncoding=new UTF8Encoding(false)});
+            StandardOutputEncoding=new UTF8Encoding(false),StandardErrorEncoding=new UTF8Encoding(false)}));
         try{p.StandardInput.Close();}catch(IOException){}
         return p;
     }
@@ -171,8 +177,8 @@ static class LlmAntigravity {
     static void Clean(string exe,string id){
         if(id==null || !AgyRun.Id.IsMatch(id))return;
         try{
-            using(var p=Process.Start(new ProcessStartInfo(exe,"conversations clean --yes "+id){UseShellExecute=false,CreateNoWindow=true,
-                RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=Path.GetTempPath()})){
+            using(var p=Process.Start(Quiet(new ProcessStartInfo(exe,"conversations clean --yes "+id){UseShellExecute=false,CreateNoWindow=true,
+                RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,WorkingDirectory=Path.GetTempPath()}))){
                 try{p.StandardInput.Close();}catch(IOException){}
                 p.StandardOutput.ReadToEndAsync();p.StandardError.ReadToEndAsync();
                 if(!p.WaitForExit(15000))LlmClaudeCode.KillTree(p.Id);

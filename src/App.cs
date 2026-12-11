@@ -90,6 +90,8 @@ sealed class Lobby : Form {
             using(var f=new LlmSettingsForm(settings,llm.Problem))if(f.ShowDialog(this)==DialogResult.OK)advisor.FolderSaved(settings.Transcripts);
         };
         Shown+=async (s,e)=>{dir=Game.Dir();await Work(Scan);};
+        // After an update: what changed, once (WhatsNew.cs). Registered second, so the scan has started.
+        Shown+=(s,e)=>WhatsNew.ShowIfUpdated(this,Game.Profile);
         FormClosing+=OnClose;
     }
     void Place(Control c,int x,int y,int w,int h){c.SetBounds(x,y,w,h);Controls.Add(c);}

@@ -30,6 +30,8 @@ sealed class LlmSettingsForm : Form {
     readonly Button forget=new Button{Text="刪除已存key"}, test=new Button{Text="測試連線"}, save=new Button{Text="儲存"}, cancel=new Button{Text="取消",DialogResult=DialogResult.Cancel};
     readonly Button signIn=new Button{Text=SignInText,BackColor=Color.Black,ForeColor=Color.White,FlatStyle=FlatStyle.Flat}, signOut=new Button{Text="登出"};
     readonly LinkLabel usage=new LinkLabel{Text="管理用量"};
+    // Shown in place of the "forget the key" button when the route's program (LlmRoute.Locate) is not installed.
+    readonly LinkLabel install=new LinkLabel{Text="前往官方安裝頁"};
     readonly CheckBox keep=new CheckBox{Text="存到資料夾（結束後可再問）"};
     readonly Button pick=new Button{Text="選擇資料夾…"};
     readonly Label folderState=new Label{AutoSize=false};
@@ -47,7 +49,7 @@ sealed class LlmSettingsForm : Form {
         Place(new Label{Text="模型"},16,55,90,24);Place(model,110,52,354,28);
         Place(new Label{Text="思考程度"},16,93,90,24);Place(effort,110,90,132,28);Place(effortState,250,86,214,36);
         Place(keyLabel,16,131,90,24);Place(key,110,128,354,28);Place(account,110,128,354,28);
-        Place(keyState,110,162,240,40);Place(forget,354,162,110,30);
+        Place(keyState,110,162,240,40);Place(forget,354,162,110,30);Place(install,354,167,110,22);
         Place(signIn,110,162,200,30);Place(signOut,316,162,70,30);Place(usage,394,167,70,22);Place(planState,110,196,354,24);
         Place(note,16,224,448,130);
         Place(new Label{Text="對話紀錄"},16,363,90,24);Place(keep,110,360,236,28);Place(pick,354,358,110,30);Place(folderState,16,392,448,80);
@@ -67,6 +69,9 @@ sealed class LlmSettingsForm : Form {
         route.SelectedIndexChanged+=(s,e)=>ShowRoute();
         account.SelectedIndexChanged+=(s,e)=>PickAccount();
         effort.SelectedIndexChanged+=(s,e)=>ShowEffort();
+        install.LinkClicked+=(s,e)=>{if(shown!=null && shown.InstallUrl!=null)Browse(shown.InstallUrl);};
+        // Coming back from the browser or an installer: look for the program again.
+        Activated+=(s,e)=>ShowCli();
         model.TextChanged+=(s,e)=>ShowEffort();
         forget.Click+=(s,e)=>Forget();
         test.Click+=async (s,e)=>await Test();
@@ -95,7 +100,7 @@ sealed class LlmSettingsForm : Form {
         effort.Items.Clear();effort.Enabled=OnLevels && !busy;
         if(r==null){
             model.Text="";
-            keyState.Text="";forget.Enabled=false;effortState.Text="";
+            keyState.Text="";forget.Enabled=false;effortState.Text="";install.Visible=false;
             note.Text="LLM建議尚未設定。選擇接入方式後，在對局中按F9開啟建議視窗。接入方式與模型的變更最晚從下一局生效。";
             return;
         }
@@ -103,6 +108,7 @@ sealed class LlmSettingsForm : Form {
         string m;model.Text=edited.TryGetValue(r.Id,out m) && m.Length>0?m:settings.Model(r.Id);
         key.Enabled=r.NeedsKey;forget.Enabled=r.NeedsKey && settings.HasKey(r.Id);
         keyState.Text=!r.NeedsKey?"這個接入方式不需要API key。":settings.HasKey(r.Id)?"已儲存API key（以Windows帳戶加密）；留白表示不變更。":"尚未儲存API key。";
+        ShowCli();
         if(OnLevels){
             foreach(var level in r.Efforts)effort.Items.Add(new EffortItem(level,level==r.Efforts[0]));
             string chosen;if(!editedEffort.TryGetValue(r.Id,out chosen))chosen=settings.Effort(r.Id);
@@ -117,6 +123,19 @@ sealed class LlmSettingsForm : Form {
             // "At the latest": the duel of a game that has not opened the window yet takes the settings at its first F9.
             (OnLevels?"接入方式、模型與思考程度":"接入方式與模型")+"的變更最晚從下一局生效。";
         if(OnChatGpt)ShowAccounts(null,true);
+    }
+    // A route that runs a program on this computer: whether it is installed, and the link to its install page when
+    // it is not. The other routes keep their API key line.
+    void ShowCli(){
+        var r=shown;
+        bool cli=r!=null && r.Locate!=null,missing=cli && r.Locate()==null;
+        install.Visible=missing;
+        if(!cli)return;
+        forget.Visible=!missing;
+        keyState.Text=CliNote(r,missing);
+    }
+    internal static string CliNote(LlmRoute r,bool missing){
+        return missing?"找不到"+r.Cli+"。請先安裝並登入一次。":"已找到"+r.Cli+"。這個接入方式不需要API key。";
     }
     sealed class EffortItem {
         public readonly string Level;

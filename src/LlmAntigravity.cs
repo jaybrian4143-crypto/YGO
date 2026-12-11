@@ -57,6 +57,9 @@ static class LlmAntigravity {
     public static bool Leveled(string model){return Level.IsMatch(model??"") || Array.IndexOf(Families,model)>=0;}
     // The level at the end of a name, or null: how a setting saved before the level became a choice kept it.
     public static string LevelOf(string model){var m=Level.Match(model??"");return m.Success?m.Groups[1].Value:null;}
+    // Google's download page; its CLI section gives the Windows install command, which installs to the folder Find
+    // looks in (read 2026-12-11).
+    public const string InstallUrl="https://antigravity.google/download/";
     public static string Find(){return LlmClaudeCode.Which("agy.exe",Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"agy\bin"));}
     // The line cmd.exe runs. cmd parses it, so the model, which the player may type, must match a plain pattern, and the
     // paths are always quoted and may not hold "%" (cmd expands it even inside quotes).
@@ -102,7 +105,7 @@ static class LlmAntigravity {
     public static string Ask(string model,string system,string prompt,int timeoutMs,string root){
         var clock=Stopwatch.StartNew();
         string exe=Find();
-        if(exe==null)throw new LlmException("找不到Antigravity CLI（agy.exe）。請以官方安裝方式安裝Antigravity CLI並先登入一次。",true);
+        if(exe==null)throw new LlmException("找不到Antigravity CLI（agy.exe）。請到官方下載頁安裝並先登入一次："+InstallUrl,true);
         // Runs take turns. The wait for an earlier one ends at the time limit, or when this question is cancelled (LlmCall).
         while(!Monitor.TryEnter(Gate,250)){
             if(LlmCall.Cancelled)throw LlmCall.Stopped();

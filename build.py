@@ -20,6 +20,9 @@ def main():
     version = (ROOT / "VERSION").read_text().strip()
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("VERSION must be a three-part version")
+    # The launcher shows this version's section of WHATSNEW.md after an update (src/WhatsNew.cs).
+    if not re.search(r"(?m)^## " + re.escape(version) + r"\s*$", (ROOT / "WHATSNEW.md").read_text(encoding="utf-8")):
+        raise ValueError("WHATSNEW.md has no section for " + version)
     BUILD.mkdir(exist_ok=True)
     vendor = BUILD / "upstream.zip"
     if not vendor.exists():
@@ -80,6 +83,7 @@ def main():
                     "/resource:" + str(updater) + ",YGO-Update.exe",
                     "/resource:" + str(ROOT / "YgoMaster-LICENSE.txt") + ",YgoMaster-LICENSE.txt",
                     "/resource:" + str(BUILD / "game.zip") + ",game.zip",
+                    "/resource:" + str(ROOT / "WHATSNEW.md") + ",WHATSNEW.md",
                     "/reference:System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll,System.Web.Extensions.dll,System.Security.dll",
                     str(BUILD / "Release.cs"), *map(str, sorted((ROOT / "src").glob("*.cs")))]
     subprocess.run([options[0], "/out:" + str(dest)] + options[1:], check=True)

@@ -40,6 +40,7 @@ static class Checks {
             CheckRefusals();
             CheckReask();
             CheckLevels(dir);
+            CheckGuidance(dir);
             CheckPanel();
             CheckPick(dir);
             CheckChatGpt(dir);
@@ -203,6 +204,35 @@ static class Checks {
     }
     // Thinking levels on the three API key routes, the ChatGPT plan route and Antigravity: medium, high and xhigh, the
     // first by default, and no request field that asks for a fast mode.
+    // The install guidance for the two routes that run a program on this computer, and the window that shows what
+    // changed after an update.
+    static void CheckGuidance(string dir){
+        LlmRoute cc=LlmRoutes.Find("claude-code"),agy=LlmRoutes.Find(LlmAntigravity.Route);
+        Expect(cc.Locate!=null && cc.InstallUrl=="https://code.claude.com/docs/en/setup" && agy.Locate!=null && agy.InstallUrl=="https://antigravity.google/download/" &&
+               LlmRoutes.All.Where(r=>r!=cc && r!=agy).All(r=>r.Locate==null && r.InstallUrl==null && r.Cli==null),"Install page of a route that runs a program");
+        Expect(LlmSettingsForm.CliNote(cc,true).StartsWith("找不到Claude Code") && LlmSettingsForm.CliNote(agy,true).Contains("agy.exe") &&
+               LlmSettingsForm.CliNote(cc,false).StartsWith("已找到"),"Settings line for a missing program");
+        // The reason of a failed question is scrubbed of paths before it is recorded: the install page's address stays.
+        foreach(string url in new[]{LlmClaudeCode.InstallUrl,LlmAntigravity.InstallUrl})
+            Expect(LlmAntigravity.Scrub("找不到程式。請到官方安裝頁安裝並先登入一次："+url).EndsWith(url),"Install page lost from a recorded failure: "+url);
+        var notes=WhatsNew.Parse("# title\nintro\n## 1.0.9\n- nine\n\n## 1.0.10\n- ten\n- more\n## 1.0.8\n- eight\n");
+        Expect(notes.Count==3 && notes[0].Version==new Version("1.0.10") && notes[0].Text=="- ten"+Environment.NewLine+"- more" && notes[2].Text=="- eight","Update notes parsed: "+notes.Count);
+        Func<string,string,bool,string> pending=(current,seen,ran)=>string.Join(",",WhatsNew.Pending(notes,new Version(current),seen==null?null:new Version(seen),ran).Select(e=>e.Version.ToString()).ToArray());
+        // A first install shows nothing; an update shows every section since the one seen, never one of a later version;
+        // a PC updated from a version without this window shows the current section only.
+        Expect(pending("1.0.10",null,false)=="" && pending("1.0.10","1.0.8",true)=="1.0.10,1.0.9" && pending("1.0.9","1.0.8",true)=="1.0.9" &&
+               pending("1.0.9","1.0.9",true)=="" && pending("1.0.9",null,true)=="1.0.9","Update notes to show: "+pending("1.0.10","1.0.8",true));
+        string profile=Path.Combine(dir,"whatsnew");
+        Expect(WhatsNew.Seen(profile)==null && !WhatsNew.RanBefore(profile,new Version("1.0.9")),"Update notes state of a new profile");
+        Directory.CreateDirectory(Path.Combine(profile,"updates","1.0.9"));
+        Expect(!WhatsNew.RanBefore(profile,new Version("1.0.9")),"The current version's own folder counted as an earlier version");
+        Directory.CreateDirectory(Path.Combine(profile,"updates","1.0.8"));
+        WhatsNew.Mark(profile,new Version("1.0.9"));
+        Expect(WhatsNew.RanBefore(profile,new Version("1.0.9")) && WhatsNew.Seen(profile)==new Version("1.0.9"),"Update notes state not kept");
+        // The launcher carries the notes, with a section for the version it is built as.
+        Expect(WhatsNew.Parse(WhatsNew.Notes()).Any(e=>e.Version==new Version(Release.Version) && e.Text.Length>0),"No update notes for this version in the launcher");
+        Expect(WhatsNew.Compose(notes.Take(2).ToList()).StartsWith("v1.0.10"+Environment.NewLine+"- ten"),"Update notes text");
+    }
     static void CheckLevels(string dir){
         var s=new LlmSettings(Path.Combine(dir,"llm-api-levels")){Route="openai"};
         Expect(s.Effort("anthropic")=="medium" && s.Effort("openai")=="medium" && s.Effort("gemini")=="medium" &&

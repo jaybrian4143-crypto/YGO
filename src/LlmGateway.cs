@@ -53,9 +53,12 @@ static class LlmCall {
 
 sealed class LlmRoute {
     public string Id,Name,Note,DefaultModel; public string[] Models; public bool NeedsKey;
-    // The thinking levels the player can choose on this route, the default first; null where the route fixes it (the
-    // ChatGPT plan route asks for low; on Antigravity the level is part of the model's name).
+    // The thinking levels the player can choose on this route, the default first; null where the route has no choice.
     public string[] Efforts;
+    // A route that runs a program installed on this computer: its name as shown to the player, how the launcher
+    // finds it (null when it is not installed) and the vendor's own install page, which the settings dialog links to
+    // and the error of a question names when the program is missing. Null on the other routes.
+    public string Cli,InstallUrl; public Func<string> Locate;
     public override string ToString(){return Name;}
 }
 
@@ -84,12 +87,14 @@ static class LlmRoutes {
             Note="以你自己的Gemini API key呼叫Interactions API，費用由你的帳號支付。"},
         new LlmRoute{Id="claude-code",Name="Claude訂閱（本機Claude Code）",NeedsKey=false,DefaultModel="claude-opus-5-5",
             Models=new[]{"claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5"},Efforts=LlmClaudeCode.Efforts,
+            Cli="Claude Code（claude.exe）",InstallUrl=LlmClaudeCode.InstallUrl,Locate=LlmClaudeCode.Find,
             Note="使用這台電腦上你已登入的Claude Code（claude.exe），所有工具皆停用；啟動器不讀取也不保存其登入資訊。每次提問另需約2秒啟動時間。"},
         // Model families from `agy models` (agy 1.5.28, 2026-12-11). agy names a model with its reasoning effort at the
         // end ("gemini-4-hydrogen-medium"); the list holds the names without it and LlmAntigravity.Slug adds the chosen
         // level.
         new LlmRoute{Id=LlmAntigravity.Route,Name="Antigravity方案（本機Antigravity CLI）",NeedsKey=false,DefaultModel="gemini-4-hydrogen",
             Models=LlmAntigravity.Families,Efforts=ApiEfforts,
+            Cli="Antigravity CLI（agy.exe）",InstallUrl=LlmAntigravity.InstallUrl,Locate=LlmAntigravity.Find,
             Note="使用這台電腦上你已登入的Antigravity CLI（agy.exe），工具由權限規則與hook封鎖並逐次檢查；啟動器不讀取其登入資訊。每次提問另需數秒啟動時間。"},
     };
     public static LlmRoute Find(string id){return All.FirstOrDefault(r=>r.Id==id);}
@@ -684,6 +689,8 @@ static class LlmClaudeCode {
     static readonly string[] Routing={"ANTHROPIC_BASE_URL","ANTHROPIC_CUSTOM_HEADERS",
         "CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_MANTLE","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_USE_ANTHROPIC_AWS","CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD"};
+    // Anthropic's install page for Claude Code (read 2026-12-11).
+    public const string InstallUrl="https://code.claude.com/docs/en/setup";
     public static string Find(){return Which("claude.exe",Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),@".local\bin"));}
     // The first PATH folder holding the program, else the folder its official installer uses.
     public static string Which(string program,string installDir){
@@ -708,7 +715,7 @@ static class LlmClaudeCode {
     }
     public static string Ask(string model,string effort,string system,string prompt,int timeoutMs){
         string exe=Find();
-        if(exe==null)throw new LlmException("找不到Claude Code（claude.exe）。請以官方安裝方式安裝Claude Code並先登入一次。",true);
+        if(exe==null)throw new LlmException("找不到Claude Code（claude.exe）。請到官方安裝頁安裝並先登入一次："+InstallUrl,true);
         // An empty working folder holding only this question's system text; the deck and situation never go on argv.
         string work=Path.Combine(Path.GetTempPath(),"YGO-LAN-LLM");Directory.CreateDirectory(work);
         string systemFile=Path.Combine(work,"system-"+Guid.NewGuid().ToString("N")+".txt");

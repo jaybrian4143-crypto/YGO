@@ -47,6 +47,9 @@ namespace YgoMasterClient
     {
         public const int ViewWaitInput = 4, ViewRunDialog = 55, ViewRunList = 56;
         public const int ViewCardHappen = 35, ViewChainSet = 52, ViewRunSummon = 57, ViewRunSpSummon = 58;
+        public const int ViewBattleAttack = 12;
+        /// <summary>BattleAttack's p3 for an attack on the player; 0-6 are the attacked monster's zone.</summary>
+        public const int AttackDirect = 7;
         public const int PosHand = 13, PosExtra = 14, PosDeck = 15, PosGrave = 16, PosBanish = 17, PosSelect = 18;
         public const int CmdAttack = 0, CmdLook = 1, CmdSurrender = 11, CmdDecide = 12, CmdDraw = 13;
         public const int ListBlindSelect = 138;
@@ -380,13 +383,13 @@ namespace YgoMasterClient
     sealed class AgentTimeline
     {
         readonly List<string> lines = new List<string>();
-        AgentBoard last;
+        AgentBoard last, previous;
         int happenLine = -1, happenEffect = -1, happenOwner = -1;
         /// <summary>Lines kept (the oldest go first); Dropped counts the lines removed since the last Reset.</summary>
         public int Keep = 40;
         public int Dropped { get; private set; }
 
-        public void Reset() { lines.Clear(); last = null; happenLine = -1; happenEffect = -1; happenOwner = -1; Dropped = 0; }
+        public void Reset() { lines.Clear(); last = null; previous = null; happenLine = -1; happenEffect = -1; happenOwner = -1; Dropped = 0; }
 
         public IList<string> Lines { get { return lines; } }
 
@@ -394,6 +397,7 @@ namespace YgoMasterClient
         {
             var before = last;
             last = now;
+            previous = before;
             if (before == null) return;
             string who = now.TurnPlayer == now.Me ? "your" : "the opponent's";
             if (now.Turn != before.Turn) Add("Turn " + (now.Turn + 1) + " (" + who + " turn) begins.");
@@ -445,6 +449,12 @@ namespace YgoMasterClient
         /// seat; in those 10 it had moved on and the line names no card. Whether a room, where the board may be read
         /// later than the event, leaves more of them unnamed is not known. Call after Observe with the board read for
         /// the same event, so the moves that led to the announcement come first.
+        /// BattleAttack (12), read from 2,831 such events of 188 headless duels (2026-12-11): the low byte of p1 is the
+        /// attacking player and the next byte the attacker's zone; p2 is the other player; p3 is -1 while only the
+        /// attacker is chosen (no line), the attacked monster's zone (0-6), or 7 for a direct attack. In every event
+        /// the attacker stood at that zone, and so did the target of an attack on a monster. The line names the
+        /// monster this seat sees at the zone on the board read for the event, else on the board before it (the
+        /// battle may already have removed it); a face-down target stays "a face-down monster".
         /// </summary>
         public void Announce(AgentBoard now, int view, int p1, int p2, int p3, AgentCardText text)
         {
@@ -472,6 +482,7 @@ namespace YgoMasterClient
                 happenLine = -1;
                 happenOwner = -1;
             }
+            else if (view == AgentIds.ViewBattleAttack) Attack(now, p1, p2, p3, text);
             else if (view == AgentIds.ViewRunSummon || view == AgentIds.ViewRunSpSummon)
             {
                 var c = now.ByUid(p2);
@@ -479,6 +490,27 @@ namespace YgoMasterClient
                 if (c == null) Add(Who(now, p1 & 1) + ": " + kind + ".");
                 else Add(Who(now, c.Owner) + ": " + kind + (c.Visible ? " of \"" + text.Name(c.CardId) + "\"" : "") + ".");
             }
+        }
+
+        void Attack(AgentBoard now, int p1, int p2, int p3, AgentCardText text)
+        {
+            if (p3 < 0) return;
+            int owner = p1 & 0xFF, pos = (p1 >> 8) & 0xFF;
+            if (owner > 1 || pos > 6) return;
+            string target;
+            if (p3 == AgentIds.AttackDirect) target = null;
+            else if ((p2 == 0 || p2 == 1) && p3 <= 6) target = Monster(now, p2, p3, text) + " (" + AgentIds.Zone(p3) + ")";
+            else return;
+            Add(Who(now, owner) + ": " + Monster(now, owner, pos, text) + (target == null ? " attacks directly." : " attacks " + target + "."));
+        }
+
+        // The monster at a zone as this seat sees it, on the board of the event or the one before it.
+        string Monster(AgentBoard now, int owner, int pos, AgentCardText text)
+        {
+            var c = now.At(owner, pos, 0);
+            if (c == null && previous != null) c = previous.At(owner, pos, 0);
+            if (c == null) return "a monster";
+            return c.Visible && c.CardId > 0 ? "\"" + text.Name(c.CardId) + "\"" : "a face-down monster";
         }
 
         static string Who(AgentBoard b, int owner) { return owner == b.Me ? "You" : "Opponent"; }

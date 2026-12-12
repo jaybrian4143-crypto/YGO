@@ -88,7 +88,13 @@ namespace YgoMasterClient
         string[] messages = new string[0];
         static readonly string[] Kinds = { "Normal", "Effect", "Fusion", "Fusion/Effect", "Ritual", "Ritual/Effect", "Toon", "Spirit",
             "Union", "Gemini", "Token", "God", "Dummy", "Spell", "Trap", "Tuner", "Tuner/Effect", "Synchro", "Synchro/Effect",
-            "Synchro/Tuner", "Dark Tuner", "Dark Synchro", "Xyz", "Xyz/Effect", "Flip", "Pendulum", "Pendulum/Effect" };
+            "Synchro/Tuner", "Dark Tuner", "Dark Synchro", "Xyz", "Xyz/Effect", "Flip", "Pendulum", "Pendulum/Effect",
+            // 27 on, in the order of the upstream mod's CardKind list: the kinds whose monsters cannot be Normal Summoned
+            // or Set (many boss monsters are kind 27) and the mixed kinds. Without a name here a card showed "kind 27".
+            "Effect, Special Summon only", "Toon, Special Summon only", "Spirit, Special Summon only", "Tuner/Effect, Special Summon only",
+            "Dark Tuner, Special Summon only", "Flip/Tuner", "Pendulum/Tuner", "Xyz/Pendulum", "Pendulum/Flip", "Synchro/Pendulum",
+            "Union/Tuner", "Ritual/Spirit", "Fusion/Tuner", "Pendulum/Effect, Special Summon only", "Fusion/Pendulum",
+            "Link", "Link/Effect", "Pendulum/Tuner (Normal)", "Pendulum/Spirit" };
         readonly Dictionary<int, Entry> cards = new Dictionary<int, Entry>();
 
         public AgentCardText() { }
